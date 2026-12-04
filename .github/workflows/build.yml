@@ -52,7 +52,7 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          targets=(sso25_vst3_plugin sso25_clap_plugin sso25_standalone_plugin EngineTest)
+          targets=(sso25_vst3_plugin sso25_clap_plugin sso25_standalone_plugin EngineTest Vst3Host)
           [[ "${{ matrix.name }}" == linux ]] && targets+=(sso25_lv2_plugin)
           [[ "${{ matrix.name }}" == macos ]] && targets+=(sso25_au_plugin)
           cmake --build build --config Release --parallel --target "${targets[@]}"
@@ -96,3 +96,19 @@ jobs:
         with:
           name: SSO-25-YUP-${{ matrix.name }}
           path: pkg/*.zip
+
+      # Load the packaged VST3 the way a DAW does, and play it (Windows and Linux)
+      - name: Plugin load test
+        if: matrix.name != 'macos'
+        shell: bash
+        run: |
+          find pkg/SSO-25-YUP -maxdepth 4 | sort
+          host=$(find build -path build/_deps -prune -o \( -name Vst3Host -o -name Vst3Host.exe \) -type f -print | head -1)
+          mod=$(find pkg/SSO-25-YUP/SSO-25.vst3/Contents \( -name 'SSO-25.vst3' -o -name 'SSO-25.so' \) -type f | head -1)
+          echo "host: $host  module: $mod"
+          if [[ "${{ matrix.name }}" == windows ]]; then
+            dumpbin=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -find '**/Hostx64/x64/dumpbin.exe' | head -1 | tr -d '\r')
+            "$dumpbin" -nologo -dependents "$mod" || true
+          fi
+          for mode in params load play state; do echo "== $mode"; "$host" "$mod" $mode; done
+
