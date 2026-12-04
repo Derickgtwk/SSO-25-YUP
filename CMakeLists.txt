@@ -10,6 +10,9 @@ cmake_minimum_required (VERSION 3.31)
 set (target_name sso25)
 set (target_version "0.9.0")
 project (${target_name} VERSION ${target_version})
+if (APPLE)
+    enable_language (OBJC OBJCXX)   # YUP's Apple sources are Objective-C++
+endif()
 
 set (YUP_DIR "" CACHE PATH "Path to a YUP checkout (leave empty to download)")
 set (YUP_GIT_COMMIT 825dbebe31adee7edb45b6364842a30e1fef6ba6)

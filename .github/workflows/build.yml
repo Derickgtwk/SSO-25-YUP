@@ -33,7 +33,7 @@ jobs:
           sudo apt-get install -y ninja-build libasound2-dev libjack-jackd2-dev libcurl4-openssl-dev \
             libfreetype6-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxi-dev \
             libxinerama-dev libxrandr-dev libxrender-dev libxfixes-dev libxss-dev libxtst-dev \
-            libxkbcommon-dev libglu1-mesa-dev libegl1-mesa-dev mesa-common-dev
+            libxkbcommon-dev libdrm-dev libgbm-dev libglu1-mesa-dev libegl1-mesa-dev mesa-common-dev
 
       - name: macOS tools
         if: matrix.name == 'macos'
@@ -69,7 +69,8 @@ jobs:
           mkdir -p "$dst"
           pick() { find build -path build/_deps -prune -o -name "$1" -print | grep -v '/_deps/' | head -1; }
           for b in SSO-25.vst3 SSO-25.clap SSO-25.lv2 SSO-25.component; do
-            p=$(pick "$b"); [[ -n "$p" ]] && cp -R "$p" "$dst/"
+            p=$(pick "$b")
+            if [[ -n "$p" ]]; then cp -R "$p" "$dst/"; fi
           done
           case "${{ matrix.name }}" in
             windows) cp "$(pick SSO-25.exe)" "$dst/" ;;
