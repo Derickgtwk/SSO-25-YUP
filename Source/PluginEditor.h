@@ -94,6 +94,7 @@ class Fader : public yup::Component
 {
 public:
     std::function<float()> getValue;              // 0..1
+    float lastDrawn = -1.0f;                      // the value painted last
     std::function<void (float)> setValue;
     std::function<void (bool)> onGesture;         // begin / end of a drag
     std::function<void()> onMenu, onReset;

@@ -696,7 +696,8 @@ void Fader::paint (yup::Graphics& g)
     const auto b = getLocalBounds();
     const float cy = b.getCenterY();
     const float x0 = 6.0f, x1 = b.getWidth() - 6.0f;
-    const float pos = x0 + (x1 - x0) * (getValue ? getValue() : 0.0f);
+    lastDrawn = getValue ? getValue() : 0.0f;
+    const float pos = x0 + (x1 - x0) * lastDrawn;
     const R groove (b.getX(), cy - 3.0f, b.getWidth(), 6.0f);
 
     g.setFillColor (yup::Colors::white.withAlpha (0.25f));
@@ -1542,8 +1543,9 @@ void LowreyAudioProcessorEditor::timerCallback()
 
     cleanButton.setLatched (proc.getPlain (kParamClean) > 0.5f);
     for (auto& t : tabs) t->animate (dt);
-    expressionFader.repaint();
-    masterFader.repaint();
+    // the faders follow their parameters (host automation, MIDI): repainted only when they moved
+    for (auto* f : { &expressionFader, &masterFader })
+        if (f->getValue && std::abs (f->getValue() - f->lastDrawn) > 1.0e-5f) f->repaint();
 
     // the help bubble, after the pointer has rested on a control for a moment
     if (hovered != nullptr && ! bubble.isVisible() && nowMs() - hoverSince > 900)
