@@ -1,0 +1,569 @@
+// Offline test of the Lowrey engine (no JUCE needed):
+//   g++ -O2 -std=c++17 -I../Source tests/EngineTest.cpp -o engine_test && ./engine_test out_dir
+// Checks tuning, octave locking, foldback and the cost of full polyphony, then renders demo WAVs.
+
+#include "dsp/LowreyEngine.h"
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace lowrey;
+
+static int failures = 0;
+#define CHECK(cond, ...) do { if (! (cond)) { ++failures; std::printf ("FAIL: "); std::printf (__VA_ARGS__); std::printf ("\n"); } else { std::printf ("ok:   "); std::printf (__VA_ARGS__); std::printf ("\n"); } } while (0)
+
+static const double SR = 48000.0;
+
+static double measureFreq (const std::vector<float>& x)
+{
+    // rising zero crossings with linear interpolation
+    double first = -1, last = -1; int count = 0;
+    for (size_t i = 1; i < x.size(); ++i)
+        if (x[i - 1] < 0 && x[i] >= 0)
+        {
+            const double t = (double) (i - 1) + (-x[i - 1]) / (x[i] - x[i - 1]);
+            if (first < 0) first = t; else ++count;
+            last = t;
+        }
+    return count > 0 ? count / ((last - first) / SR) : 0.0;
+}
+
+static void writeWav (const std::string& path, const std::vector<float>& x)
+{
+    FILE* f = std::fopen (path.c_str(), "wb");
+    if (! f) { std::printf ("cannot write %s\n", path.c_str()); return; }
+    const uint32_t n = (uint32_t) x.size(), sr = (uint32_t) SR, dataBytes = n * 2;
+    auto w32 = [&] (uint32_t v) { std::fwrite (&v, 4, 1, f); };
+    auto w16 = [&] (uint16_t v) { std::fwrite (&v, 2, 1, f); };
+    std::fwrite ("RIFF", 1, 4, f); w32 (36 + dataBytes); std::fwrite ("WAVEfmt ", 1, 8, f);
+    w32 (16); w16 (1); w16 (1); w32 (sr); w32 (sr * 2); w16 (2); w16 (16);
+    std::fwrite ("data", 1, 4, f); w32 (dataBytes);
+    for (float s : x) { int v = (int) std::lround (std::clamp (s, -1.0f, 1.0f) * 32767.0f); w16 ((uint16_t) (int16_t) v); }
+    std::fclose (f);
+}
+
+struct Ev { double t; int div; int key; bool on; };
+
+static std::vector<float> renderScore (Engine& e, const std::vector<Ev>& evs, double seconds)
+{
+    std::vector<float> out ((size_t) (seconds * SR));
+    size_t pos = 0, ei = 0;
+    while (pos < out.size())
+    {
+        size_t next = out.size();
+        if (ei < evs.size()) next = std::min (next, (size_t) (evs[ei].t * SR));
+        if (next > pos) { e.render (out.data() + pos, (int) (next - pos)); pos = next; }
+        while (ei < evs.size() && (size_t) (evs[ei].t * SR) <= pos)
+        {
+            if (evs[ei].on) e.noteOn (evs[ei].div, evs[ei].key); else e.noteOff (evs[ei].div, evs[ei].key);
+            ++ei;
+        }
+    }
+    return out;
+}
+
+int main (int argc, char** argv)
+{
+    const std::string outDir = argc > 1 ? argv[1] : ".";
+
+    // ------------------------------------------------ generator: tuning and locking
+    {
+        ToneGenerator g; g.prepare (SR);
+        std::vector<float> t0, t12, t60;
+        for (int i = 0; i < (int) SR; ++i) { g.tick (1.0); t0.push_back (g.sq[0]); t12.push_back (g.sq[12]); t60.push_back (g.sq[60]); }
+        const double f0 = measureFreq (t0), f60 = measureFreq (t60), f12 = measureFreq (t12);
+        CHECK (std::fabs (f0 - 65.406) < 0.05, "tone 0 (C2) = %.3f Hz (65.406 expected)", f0);
+        CHECK (std::fabs (f12 - 130.81) < 0.1, "tone 12 (C3) = %.3f Hz (130.81 expected)", f12);
+        CHECK (std::fabs (f60 - 2093.0) < 0.5, "tone 60 (C7) = %.2f Hz (2093.0 expected)", f60);
+
+        // locking: C2 is the next flip-flop down from C3 and toggles on its falls, so every fall
+        // of C2 must coincide (within one sample) with a fall of C3
+        int mismatched = 0, falls = 0;
+        auto fall = [] (const std::vector<float>& v, size_t i) { return i > 0 && i < v.size() && v[i - 1] > 0 && v[i] <= 0; };
+        for (size_t i = 2; i + 2 < t0.size(); ++i)
+            if (fall (t0, i)) { ++falls; if (! (fall (t12, i - 1) || fall (t12, i) || fall (t12, i + 1))) ++mismatched; }
+        CHECK (falls > 60 && mismatched == 0, "C2 falls coincide with C3 falls (octave-locked dividers), %d of %d mismatched", mismatched, falls);
+    }
+
+    // ------------------------------------------------ waveforms: V1 cosine-cap pulse, slow-rise divider wave
+    {
+        ToneGenerator g; g.prepare (SR);
+        std::vector<float> v1, dv; v1.reserve ((size_t) SR); dv.reserve ((size_t) SR);
+        std::vector<float> bass; bass.reserve ((size_t) SR);
+        for (int i = 0; i < (int) SR; ++i) { g.tick (1.0); v1.push_back (g.sq[60]); dv.push_back (g.sq[48]); bass.push_back (g.sq[0]); }
+        auto amp = [] (const std::vector<float>& x, double f)
+        {
+            const double w = 2 * 3.141592653589793 * f / SR, c = 2 * std::cos (w); double s1 = 0, s2 = 0;
+            for (float v : x) { const double s0 = v + c * s1 - s2; s2 = s1; s1 = s0; }
+            return std::sqrt (s1 * s1 + s2 * s2 - c * s1 * s2) / x.size();
+        };
+        const double c7 = 2093.0, c6 = 1046.5;
+        const double r1 = amp (v1, 2 * c7) / amp (v1, c7), r2 = amp (dv, 2 * c6) / amp (dv, c6), r3 = amp (dv, 3 * c6) / amp (dv, c6);
+        std::printf ("info: V1 C7 h2/h1 %.3f; divider C6 h2/h1 %.3f, h3/h1 %.3f\n", r1, r2, r3);
+        CHECK (r1 > 0.3, "V1 pulse carries a strong second harmonic (for the DBLR)");
+        const double r15 = amp (v1, 5 * c7) / amp (v1, c7);
+        std::printf ("info: V1 C7 h5/h1 %.3f\n", r15);
+        CHECK (r15 < 0.08, "V1 class-C cosine cap: upper harmonics fall off (h5/h1 %.3f, the old 30 %% pulse had 0.16)", r15);
+        // same level as the dividers: the V1 differs in shape only (owner, 2026-12-04)
+        auto rms = [] (const std::vector<float>& x) { double e = 0; for (float v : x) e += (double) v * v; return std::sqrt (e / (double) x.size()); };
+        const double levelDb = 20.0 * std::log10 (rms (v1) / rms (dv));
+        std::printf ("info: V1 C7 RMS against divider C6: %+.2f dB\n", levelDb);
+        CHECK (std::abs (levelDb) < 0.5, "V1 tones have the same RMS as the divider tones (%+.2f dB)", levelDb);
+        const double r4 = amp (dv, 4 * c6) / amp (dv, c6);
+        std::printf ("info: divider C6 h4/h1 %.3f\n", r4);
+        CHECK (r2 > 0.06 && r2 < 0.10 && r4 > 0.07 && r4 < 0.13, "dividers: even harmonics of the owner's shape (h2 about -22 dB, h4 about -20 dB)");
+        CHECK (r3 > 0.2, "dividers keep strong odd harmonics");
+        double mean = 0; for (float v : dv) mean += v; mean /= (double) dv.size();
+        CHECK (std::fabs (mean) < 0.002, "divider wave has no DC (mean %.4f)", mean);
+
+        // inherited asymmetry: C2 is the fifth divider, more symmetric than C6 but not square
+        const double c2 = 65.406;
+        const double b2 = amp (bass, 2 * c2) / amp (bass, c2), b3 = amp (bass, 3 * c2) / amp (bass, c2), b4 = amp (bass, 4 * c2) / amp (bass, c2);
+        std::printf ("info: divider C2 h2/h1 %.3f, h3/h1 %.3f, h4/h1 %.3f\n", b2, b3, b4);
+        CHECK (b2 < 0.6 * r2 && b4 < 0.6 * r4, "lower dividers inherit less asymmetry: C2 has weaker even harmonics than C6");
+        CHECK (b2 > 0.02 && b4 > 0.02, "C2 keeps even harmonics (h2 about -30 dB; the old square divider had -44 dB)");
+        CHECK (b3 > 3.0 * std::max (b2, b4) && r3 > 2.0 * std::max (r2, r4), "the third harmonic stays in front of the second and fourth");
+        const size_t whole = (size_t) std::lround (65.0 * SR / c2); // 65 whole cycles, so a part cycle does not count as DC
+        double bmean = 0; for (size_t i = 0; i < whole; ++i) bmean += bass[i]; bmean /= (double) whole;
+        CHECK (std::fabs (bmean) < 0.002, "C2 divider wave has no DC (mean %.4f)", bmean);
+    }
+
+    // ------------------------------------------------ foldback and doubler coils
+    {
+        auto mf = [] (int key, Footage f) { return mapFootage (key, f); };
+        const int F5 = 77 - kBaseMidi, Bb5 = 82 - kBaseMidi, B5 = 83 - kBaseMidi, E6 = 88 - kBaseMidi, F6 = 89 - kBaseMidi, B6 = 95 - kBaseMidi, C7 = 96 - kBaseMidi;
+        CHECK (mf (0, F16).tone == 0 && mf (0, F16).octShift == 1, "16' on the lowest key repeats one octave up");
+        CHECK (mf (11, F16).octShift == 1 && mf (12, F16).octShift == 0, "16' repeats on C2..B2 only");
+        bool eightOk = true;
+        for (int k = 0; k < kNumKeys; ++k) { auto m = mf (k, F8); if (m.tone != k || m.coil != NoCoil || m.octShift != 0) eightOk = false; }
+        CHECK (eightOk, "8' never folds: key k always sounds tone k");
+        CHECK (mf (E6, F4).coil == NoCoil && mf (F6, F4).coil == Coil3400, "4' switches to the DBLR at F (E6 direct, F6 through the 3400 coil)");
+        CHECK (mf (F6, F4).tone == F6 + 12 - 12 && mf (F6, F4).octShift == 0, "4' on F6: V1 F6 doubled, sounds F7 (correct octave)");
+        CHECK (mf (C7, F4).coil == Coil3400 && mf (C7, F4).tone == 60, "4' on C7 uses V1 C7 through the 3400 coil");
+        CHECK (mf (F5 - 1, F2).coil == NoCoil && mf (F5, F2).coil == Coil3400, "2' switches to the DBLR at F (E5 direct, F5 through the 3400 coil)");
+        CHECK (mf (Bb5, F2).coil == Coil3400 && mf (B5, F2).coil == Coil4800 && mf (E6, F2).coil == Coil4800, "2': F..A# on the 3400 coil, B..E on the 4800 coil");
+        CHECK (mf (F5, F2).octShift == 0 && mf (F6, F2).octShift == -1 && mf (F6, F2).tone == mf (F5, F2).tone, "2' from F6 repeats F5..C6 (second repetition from F)");
+        CHECK (mf (C7, F2).coil == Coil3400 && mf (C7, F2).tone == 60 && mf (B6, F2).coil == Coil3400 && mf (E6, F2).coil == Coil4800, "2' group 7 (F6..C7) goes back to the 3400 coil; group 6 (B5..E6) stays on 4800");
+    }
+
+    // ------------------------------------------------ flute collector groups
+    {
+        bool covered = true;
+        for (int f = 0; f < kNumFootages; ++f) for (int k = 0; k < kNumKeys; ++k) if (fluteGroupOfKey ((Footage) f, k) < 0) covered = false;
+        CHECK (covered, "every key of every footage belongs to a flute group");
+        CHECK (fluteGroupOfKey (F16, 64 - 36) == 0 && fluteGroupOfKey (F16, 65 - 36) == 1 && fluteGroupOfKey (F16, 96 - 36) == 4, "16': C2-E4 group 1, F4 starts group 2, C7 in group 5");
+        CHECK (fluteGroupOfKey (F8, 58 - 36) == 0 && fluteGroupOfKey (F8, 59 - 36) == 1 && fluteGroupOfKey (F8, 89 - 36) == 6, "8': C2-A#3 group 1, B3 starts group 2, F6 starts group 7");
+        CHECK (fluteGroupOfKey (F513, 94 - 36) == 7 && fluteGroupOfKey (F223, 94 - 36) == 8, "A#6-C7: group 8 on 5 1/3', group 9 (2 2/3' only) on 2 2/3'");
+        bool sameAsQuint = true;
+        for (int k = 0; k < kNumKeys; ++k)
+        {
+            const auto q = mapFootage (k, F513), t = mapFootage (k, F223);
+            if (q.tone != t.tone || q.octShift != t.octShift || q.coil != t.coil) sameAsQuint = false;
+        }
+        CHECK (sameAsQuint, "Tone Color (2 2/3' tab) plays the same tones as the Quint on every key");
+    }
+
+    // ------------------------------------------------ the doubler really plays the octave
+    {
+        auto goertzel = [] (const std::vector<float>& x, double f)
+        {
+            const double w = 2 * 3.141592653589793 * f / SR, c = 2 * std::cos (w); double s1 = 0, s2 = 0;
+            for (float v : x) { const double s0 = v + c * s1 - s2; s2 = s1; s1 = s0; }
+            return std::sqrt (s1 * s1 + s2 * s2 - c * s1 * s2) / x.size();
+        };
+        auto renderKey = [] (int key)
+        {
+            Engine e; e.prepare (SR); Settings s; s.voice[13] = 1.0f; /* String 4' */ s.swellVolFull = true; s.brillianceFull = true; e.setSettings (s);
+            e.noteOn (Engine::kUpper, key);
+            std::vector<float> x ((size_t) SR); e.render (x.data(), (int) x.size());
+            return std::vector<float> (x.begin() + 4800, x.end());
+        };
+        const auto f6 = renderKey (89 - kBaseMidi);
+        const double fund = goertzel (f6, 1396.9), oct = goertzel (f6, 2793.8);
+        CHECK (oct > 2.0 * fund, "String 4' on F6 through the 3400 coil: F7 (%.4f) dominates F6 (%.4f)", oct, fund);
+        auto rms = [] (const std::vector<float>& x) { double a = 0; for (float v : x) a += v * v; return std::sqrt (a / x.size()); };
+        const double rE = rms (renderKey (88 - kBaseMidi)), rF = rms (f6);
+        std::printf ("info: String 4' level E6 (direct V1) %.4f, F6 (DBLR) %.4f\n", rE, rF);
+        CHECK (rF > 0.4 * rE && rF < 2.5 * rE, "DBLR level is in the same range as the note below it");
+
+        // the coil tone goes through the flute low-pass groups too (owner rule, 2026-12-01)
+        auto renderFlute = [] (int voice, int key)
+        {
+            Engine e; e.prepare (SR); Settings s; s.voice[voice] = 1.0f; s.swellVolFull = true; s.brillianceFull = true; e.setSettings (s);
+            e.noteOn (Engine::kUpper, key);
+            std::vector<float> x ((size_t) SR); e.render (x.data(), (int) x.size());
+            return std::vector<float> (x.begin() + 4800, x.end());
+        };
+        const auto fl6 = renderFlute (12 /* Flute 4' */, 89 - kBaseMidi);
+        const double flE = rms (renderFlute (12, 88 - kBaseMidi)), flF = rms (fl6);
+        std::printf ("info: Flute 4' level E6 (direct V1) %.4f, F6 (DBLR + flute LP) %.4f\n", flE, flF);
+        std::printf ("info: Flute 4' F6 spectrum: F6 %.4f, F7 %.4f\n", goertzel (fl6, 1396.9), goertzel (fl6, 2793.8));
+        CHECK (goertzel (fl6, 2793.8) > 1.0 * goertzel (fl6, 1396.9), "Flute 4' on F6: the coil tone reaches the flute group and the octave dominates");
+        CHECK (flF > 0.25 * flE && flF < 2.5 * flE, "Flute 4' DBLR level is in the same range as the note below it");
+        const auto p6 = renderFlute (15 /* Piccolo 2' */, 83 - kBaseMidi);
+        const double pB = rms (p6), pBb = rms (renderFlute (15, 82 - kBaseMidi));
+        std::printf ("info: Piccolo 2' level A#5 (3400 coil) %.4f, B5 (4800 coil) %.4f\n", pBb, pB);
+        CHECK (pB > 0.0005 && pBb > 0.0005, "Piccolo 2' sounds on both coils");
+    }
+
+    // ------------------------------------------------ Automatic Orchestra (Dwg. 4)
+    {
+        auto fired = [] (int melody, std::initializer_list<int> chord)
+        {
+            Engine e; e.prepare (SR); Settings s; s.voice[5] = 1.0f; s.aocOn = true; e.setSettings (s);
+            for (int k : chord) e.noteOn (Engine::kLower, k);
+            e.noteOn (Engine::kUpper, melody);
+            std::vector<float> x (2400); e.render (x.data(), (int) x.size());
+            std::vector<int> on; for (int k = 0; k < 61; ++k) if (k != melody && e.firingLevel (k) > 0.2f) on.push_back (k);
+            return on;
+        };
+        // C major on the lower manual (C2 E2 G2 = Lowrey C1 E1 G1), melody C5 (key 36)
+        CHECK ((fired (36, { 0, 4, 7 }) == std::vector<int> { 28, 31 }), "AOC: melody C adds E and G, 3 to 11 semitones below it");
+        CHECK ((fired (60, { 0, 4, 7 }) == std::vector<int> { 52, 55 }), "AOC: the top upper key, C6 (Lowrey), still gets harmony");
+        CHECK (fired (36, { 10, 11 }).empty(), "AOC: chord tones 1 or 2 semitones below the melody are left out (DSO text)");
+        CHECK ((fired (36, { 9 }) == std::vector<int> { 33 }), "AOC: a tone 3 semitones below the melody is added");
+        CHECK ((fired (36, { 1 }) == std::vector<int> { 25 }), "AOC: a tone 11 semitones below the melody is added");
+        CHECK ((fired (24, { 5, 9, 12 }) == std::vector<int> { 17, 21 }), "AOC: melody C3 (Lowrey) reaches down to F2");
+        CHECK (fired (23, { 5, 9, 12 }).empty(), "AOC: no harmony below C3 (Lowrey) on the upper manual");
+        CHECK (fired (36, { 40, 44, 47 }).empty(), "AOC: lower keys above C4 (Lowrey) are not read");
+    }
+
+    // ------------------------------------------------ Glide (Dwg. 6)
+    {
+        auto run = [] (Engine& e, double sec) { std::vector<float> x ((size_t) (SR * sec)); e.render (x.data(), (int) x.size()); };
+        auto make = [] (bool vib, bool autoGlide)
+        {
+            auto e = std::make_unique<Engine>(); e->prepare (SR);
+            Settings s; s.vibOn = vib; s.glideAuto = autoGlide; e->setSettings (s);
+            return e;
+        };
+        {   // CONT, vibrato on: the 10 MFD vibrato capacitor sits on the line (23.5K x 10.5 uF)
+            auto e = make (true, false);
+            e->setGlideSwitch (true);  run (*e, 0.5);
+            const float down = e->glideCents();
+            e->setGlideSwitch (false); run (*e, 0.25);
+            const float tau = e->glideCents();
+            run (*e, 0.75);
+            const float back = e->glideCents();
+            std::printf ("info: glide, vibrato on: %.1f cents down, %.1f after 0.25 s, %.2f after 1 s\n", down, tau, back);
+            CHECK (down > 99.0f, "glide pulls the pitch down a semitone");
+            CHECK (tau > 30.0f && tau < 44.0f, "glide with vibrato on returns with a 0.25 s time constant");
+            CHECK (back < 2.0f, "glide with vibrato on is back in tune within 1 s");
+        }
+        {   // CONT, vibrato off: only 0.5 uF on the line, then the 12 ms soft start
+            auto e = make (false, false);
+            e->setGlideSwitch (true);  run (*e, 0.003);
+            const float start = e->glideCents();
+            run (*e, 0.047);
+            const float at50 = e->glideCents();
+            std::printf ("info: glide, vibrato off: %.1f cents at 3 ms, %.1f at 50 ms\n", start, at50);
+            CHECK (start < 15.0f, "glide starts without a step (%.1f cents at 3 ms)", start);
+            CHECK (at50 > 90.0f, "glide with vibrato off is down within 50 ms");
+            run (*e, 0.05);
+            e->setGlideSwitch (false); run (*e, 0.08);
+            CHECK (e->glideCents() < 2.0f, "glide with vibrato off is back in tune within 80 ms");
+        }
+        {   // AUTO: the 10 MFD glide capacitor charges while the switch is held
+            auto e = make (false, true);
+            e->setGlideSwitch (true); run (*e, 0.05);
+            const float early = e->glideCents();
+            run (*e, 0.3);
+            const float tau = e->glideCents();
+            run (*e, 0.85);
+            const float late = e->glideCents();
+            std::printf ("info: auto glide: %.1f cents at 50 ms, %.1f at 0.35 s, %.2f at 1.2 s (switch held)\n", early, tau, late);
+            CHECK (early > 80.0f, "auto glide drops at once");
+            CHECK (tau > 30.0f && tau < 44.0f, "auto glide starts returning at once (10 MFD x 34.5K = 0.35 s)");
+            CHECK (late < 5.0f, "auto glide is back in tune with the switch still held");
+        }
+    }
+
+    // ------------------------------------------------ owner rules for the tabs (2026-12-01)
+    {
+        auto renderTabs = [] (std::initializer_list<int> voices, int key, double holdSec, double totalSec)
+        {
+            Engine e; e.prepare (SR); Settings s; for (int v : voices) s.voice[v] = 1.0f; s.swellVolFull = true; s.brillianceFull = true; e.setSettings (s);
+            e.noteOn (Engine::kUpper, key);
+            std::vector<float> x ((size_t) (totalSec * SR));
+            const int hold = (int) (holdSec * SR);
+            e.render (x.data(), hold); e.noteOff (Engine::kUpper, key); e.render (x.data() + hold, (int) x.size() - hold);
+            return x;
+        };
+        auto rmsOf = [] (const std::vector<float>& x, double from, double to)
+        {
+            double a = 0; const size_t i0 = (size_t) (from * SR), i1 = std::min (x.size(), (size_t) (to * SR));
+            for (size_t i = i0; i < i1; ++i) a += x[i] * x[i];
+            return std::sqrt (a / (double) (i1 - i0));
+        };
+        const int A4 = 69 - kBaseMidi;
+        const double soloAlone = rmsOf (renderTabs ({ 4 }, A4, 0.5, 0.5), 0.1, 0.5);
+        const double str = rmsOf (renderTabs ({ 6 }, A4, 0.5, 0.5), 0.1, 0.5);
+        const double strSolo = rmsOf (renderTabs ({ 6, 4 }, A4, 0.5, 0.5), 0.1, 0.5);
+        std::printf ("info: Solo 8' alone %.5f, String 8' %.4f, String 8' + Solo 8' %.4f (%.1f dB)\n", soloAlone, str, strSolo, 20 * std::log10 (strSolo / str));
+        CHECK (soloAlone < 1.0e-4, "Solo 8' alone makes no sound");
+        CHECK (std::fabs (20 * std::log10 (strSolo / str) - 8.0) < 1.0, "Solo 8' raises String 8' by 8 dB");
+        const double greatSolo = rmsOf (renderTabs ({ 6, kVoiceGreatBase }, A4, 0.5, 0.5), 0.1, 0.5);
+        CHECK (std::fabs (greatSolo - str) < 0.02 * str, "Great Solo 8' does not touch the Swell");
+
+        const double tcAlone = rmsOf (renderTabs ({ kVoiceToneColor }, A4, 0.5, 0.5), 0.1, 0.5);
+        const double quint = rmsOf (renderTabs ({ kVoiceQuint }, A4, 0.5, 0.5), 0.1, 0.5);
+        const double both = rmsOf (renderTabs ({ kVoiceQuint, kVoiceToneColor }, A4, 0.5, 0.5), 0.1, 0.5);
+        std::printf ("info: Tone Color alone %.5f, Quint %.4f, Quint + Tone Color %.4f\n", tcAlone, quint, both);
+        CHECK (tcAlone < 1.0e-4 && both > quint * 1.05, "Tone Color only sounds with Quint on");
+
+        // String 8' = 8' + 4' collectors: the second harmonic is there (a lone square has none)
+        {
+            const auto x = renderTabs ({ 6 }, A4, 0.6, 0.6);
+            std::vector<float> y (x.begin() + 4800, x.end());
+            auto amp = [&] (double f) { const double w = 2 * 3.141592653589793 * f / SR, c = 2 * std::cos (w); double s1 = 0, s2 = 0;
+                                        for (float v : y) { const double s0 = v + c * s1 - s2; s2 = s1; s1 = s0; } return std::sqrt (s1 * s1 + s2 * s2 - c * s1 * s2); };
+            CHECK (amp (880.0) > 0.3 * amp (440.0), "String 8' carries the 4' collector (strong 2nd harmonic)");
+        }
+
+        // No voice is a sawtooth: a reed takes the raw divider tone, whose even harmonics are weak
+        // (h4 about -20 dB; a sawtooth has a quarter of the fundamental there, -12 dB).
+        {
+            Engine e; e.prepare (SR); Settings st; st.voice[kVoiceGreatBase + 6] = 1.0f; e.setSettings (st); // Great Trombone 8'
+            const int C3 = 48 - kBaseMidi;
+            e.noteOn (Engine::kLower, C3);
+            std::vector<float> x ((size_t) (SR * 0.5)); e.render (x.data(), (int) x.size());
+            std::vector<float> y (x.begin() + 4800, x.end());
+            auto amp = [&] (double f) { const double w = 2 * 3.141592653589793 * f / SR, c = 2 * std::cos (w); double s1 = 0, s2 = 0;
+                                        for (float v : y) { const double s0 = v + c * s1 - s2; s2 = s1; s1 = s0; } return std::sqrt (s1 * s1 + s2 * s2 - c * s1 * s2); };
+            const double r2 = amp (2 * 130.81) / amp (130.81), r3 = amp (3 * 130.81) / amp (130.81), r4 = amp (4 * 130.81) / amp (130.81);
+            std::printf ("info: Great Trombone 8' on C3: h2/h1 %.3f (4' collector), h3/h1 %.3f, h4/h1 %.3f\n", r2, r3, r4);
+            CHECK (r4 < 0.15 && r3 > 0.15, "Great Trombone 8' is filtered divider tones (8' + 4'), not a sawtooth (h4/h1 would be 0.25)");
+            CHECK (r2 > 0.05, "Great Trombone 8' has its 4' collector (voice chart: 4' coll. to 600)");
+
+            // groups 6-7 (B5..C7) take only the 8' on 1200, no 4' (owner, 2026-12-02)
+            Engine t; t.prepare (SR); t.setSettings (st);
+            t.noteOn (Engine::kLower, 84 - kBaseMidi); // C6, group 6
+            t.render (x.data(), (int) x.size());
+            y.assign (x.begin() + 4800, x.end());
+            const double top2 = amp (2 * 1046.5) / amp (1046.5);
+            std::printf ("info: Great Trombone 8' on C6: h2/h1 %.4f\n", top2);
+            // what is left there is the even harmonic of the divider's slow rise (0.038 with the 4')
+            CHECK (top2 < 0.03, "Great Trombone 8' has no 4' in groups 6-7 (only 8' on 1200)");
+            CHECK (kVoices[kVoiceGreatBase + 6].comps[2].foot == F4 && kVoices[kVoiceGreatBase + 6].comps[2].groups == Grps (1, 5),
+                   "Great Trombone 8': the 4' collector is wired to groups 1-5 only");
+        }
+
+        // Voice chart, lower manual: Diapason and French Horn share the flute part (8' groups 1-3
+        // tied on the 425 filter, groups 4-7 as flute), but their 8' + 4' voicing collectors go to
+        // different places (string amp vs 425 filter), so the two tabs must not sound the same.
+        {
+            CHECK (Grps (1, 3) == 7u && Grps (6, 7) == 96u, "group masks: Grps (1, 3) and Grps (6, 7)");
+            auto great = [] (int voice)
+            {
+                Engine e; e.prepare (SR); Settings st; st.voice[voice] = 1.0f; e.setSettings (st);
+                e.noteOn (Engine::kLower, 57 - kBaseMidi); // A3
+                std::vector<float> x ((size_t) (SR * 0.3)); e.render (x.data(), (int) x.size());
+                return x;
+            };
+            const auto d = great (kVoiceGreatBase + 2), h = great (kVoiceGreatBase + 7);
+            double diff = 0, ref = 0;
+            for (size_t i = 4800; i < d.size(); ++i) { diff += (d[i] - h[i]) * (d[i] - h[i]); ref += d[i] * d[i]; }
+            CHECK (ref > 0 && diff > 0.05 * ref, "Diapason 8' and French Horn 8' differ (voicing collectors: string amp vs 425)");
+        }
+
+        // Chart note 3: every Great 8' voice has 4' content except Clarinet and Melodia.
+        {
+            auto h2h1 = [] (int voice)
+            {
+                Engine e; e.prepare (SR); Settings st; st.voice[voice] = 1.0f; e.setSettings (st);
+                e.noteOn (Engine::kLower, 48 - kBaseMidi); // C3
+                std::vector<float> x ((size_t) (SR * 0.5)); e.render (x.data(), (int) x.size());
+                std::vector<float> y (x.begin() + 4800, x.end());
+                auto amp = [&] (double f) { const double w = 2 * 3.141592653589793 * f / SR, c = 2 * std::cos (w); double s1 = 0, s2 = 0;
+                                            for (float v : y) { const double s0 = v + c * s1 - s2; s2 = s1; s1 = s0; } return std::sqrt (s1 * s1 + s2 * s2 - c * s1 * s2); };
+                return amp (2 * 130.81) / amp (130.81);
+            };
+            const double cl = h2h1 (kVoiceGreatBase + 4), eh = h2h1 (kVoiceGreatBase + 8);
+            std::printf ("info: Great Clarinet h2/h1 %.3f, English Horn h2/h1 %.3f\n", cl, eh);
+            CHECK (cl < 0.1 && eh > 0.1, "Great Clarinet 8' has no 4' content, English Horn has (chart note 3)");
+        }
+
+        // Harpsichord = String 8' routing + medium sustain from its effect tab
+        const double strTail = rmsOf (renderTabs ({ 6 }, A4, 0.3, 0.8), 0.45, 0.6);
+        const double hpsTail = rmsOf (renderTabs ({ kVoiceEffectBase + 1 }, A4, 0.3, 0.8), 0.45, 0.6);
+        std::printf ("info: 150..300 ms after release: String 8' %.5f, Harpsichord %.4f\n", strTail, hpsTail);
+        CHECK (strTail < 1.0e-4 && hpsTail > 0.002, "Harpsichord sustains after release, String 8' does not");
+        Settings fx; fx.voice[kVoiceEffectBase + 2] = 1.0f; const Settings k = Engine::withEffectKeying (fx);
+        CHECK (k.sustOn && k.sustLong && k.vibOn && k.vibHeavy && ! k.vibFast, "Vibra-Harp switches on Vib slow/heavy and long sustain");
+    }
+
+    // ------------------------------------------------ firing system: key buss, attack tube, neons (Dwg. 6)
+    {
+        // play events on the upper manual (Swell Flute 8') and read one firing point's tone level
+        struct Step { double t; int key; bool on; };
+        auto levelAt = [] (Settings s, std::vector<Step> steps, int key, double t, int division = Engine::kUpper)
+        {
+            Engine e; e.prepare (SR); s.voice[5] = 1.0f; e.setSettings (s);
+            std::vector<float> x (48);
+            double now = 0.0;
+            for (const Step& st : steps)
+            {
+                if (st.t > t) break;
+                for (; now + 0.001 <= st.t; now += 0.001) e.render (x.data(), 48);
+                if (st.on) e.noteOn (division, st.key); else e.noteOff (division, st.key);
+            }
+            for (; now + 0.001 <= t; now += 0.001) e.render (x.data(), 48);
+            return e.firingLevel (key);
+        };
+        auto dB = [] (double v) { return 20.0 * std::log10 (std::max (v, 1.0e-6)); };
+
+        Settings slowSus; slowSus.attackSlow = true; slowSus.sustOn = true;
+        // a released note keeps sustaining when the next key is played: only keys held down are on the buss
+        const std::vector<Step> seq { { 0.0, 36, true }, { 0.40, 36, false }, { 0.45, 40, true } };
+        const double before = levelAt (slowSus, seq, 36, 0.44), after = levelAt (slowSus, seq, 36, 0.50);
+        const double alone = levelAt (slowSus, { { 0.0, 36, true }, { 0.40, 36, false } }, 36, 0.50);
+        std::printf ("info: Slow attack + sustain, released note 5 ms before / 50 ms after the next key: %.1f / %.1f dB (%.1f dB without it)\n", dB (before), dB (after), dB (alone));
+        CHECK (before > 0.5 && after > 0.95 * alone, "Slow attack does not cut a sustaining note when the next key is played");
+
+        // the attack tube makes a new note grow from nothing
+        Settings slow; slow.attackSlow = true;
+        const std::vector<Step> one { { 0.0, 40, true } };
+        const double a10 = levelAt (slow, one, 40, 0.010), a150 = levelAt (slow, one, 40, 0.15), a500 = levelAt (slow, one, 40, 0.5);
+        std::printf ("info: Slow attack, one note: %.1f dB at 10 ms, %.1f dB at 150 ms, %.1f dB at 500 ms\n", dB (a10), dB (a150), dB (a500));
+        CHECK (a10 < 0.05 && a150 > 0.2 && a150 < 0.8 && a500 > 0.8, "Slow attack swells a new note in over a few tenths of a second");
+        const double n10 = levelAt (Settings {}, one, 40, 0.010);
+        CHECK (n10 > 0.85, "Normal attack is full within 10 ms (%.2f)", n10);
+
+        // Swell Cancel kills the upper key buss; Swell to Great fires the same points from its own supply
+        Settings cancel; cancel.swellCancel = true; cancel.s2gOn = true;
+        const double upperCancelled = levelAt (cancel, one, 40, 0.1);
+        const double coupled = levelAt (cancel, one, 40, 0.1, Engine::kLower);
+        CHECK (upperCancelled < 0.01 && coupled > 0.4, "Swell Cancel silences the upper 8'-4'-2' but not Swell to Great (%.3f, %.3f)", upperCancelled, coupled);
+
+        // sustain ends by fading into the neons' voltage: Med. after 0.65 s, Long after 2.4 s
+        // (owner's recordings of a real organ)
+        Settings med; med.sustOn = true;
+        Settings lng = med; lng.sustLong = true;
+        const std::vector<Step> tap { { 0.0, 40, true }, { 0.2, 40, false } };
+        std::printf ("info: Medium sustain %.1f dB 0.3 s after release, Long %.1f dB 1.0 s after\n", dB (levelAt (med, tap, 40, 0.5)), dB (levelAt (lng, tap, 40, 1.2)));
+        CHECK (levelAt (med, tap, 40, 0.75) > 0.003 && levelAt (med, tap, 40, 1.0) < 1.0e-5f, "Medium sustain ends about 0.65 s after the key is released");
+        CHECK (levelAt (lng, tap, 40, 2.45) > 0.003 && levelAt (lng, tap, 40, 2.8) < 1.0e-5f, "Long sustain ends about 2.4 s after the key is released");
+    }
+
+    // ------------------------------------------------ Flute 8' adds to the other voices
+    {
+        // every voice comes from the same tones, so the filters' phase decides whether two tabs add
+        // or cancel. With 2-pole flute groups (the same RC filters as the reeds) adding Flute 8'
+        // must make a registration louder, never quieter (it was 1-2 dB quieter with 4 poles).
+        auto level = [] (std::initializer_list<int> voices)
+        {
+            Engine e; e.prepare (SR); Settings st; for (int v : voices) st.voice[v] = 1.0f; e.setSettings (st);
+            for (int k : { 12, 16, 19, 31, 36, 40, 43 }) e.noteOn (Engine::kUpper, k);
+            std::vector<float> x ((size_t) (1.5 * SR)); e.render (x.data(), (int) x.size());
+            double a = 0; for (size_t i = (size_t) (0.5 * SR); i < x.size(); ++i) a += (double) x[i] * x[i];
+            return 10.0 * std::log10 (a / (double) (x.size() - (size_t) (0.5 * SR)));
+        };
+        for (int v : { 6, 8, 9, 10 }) // String, Trumpet, Saxophone, Oboe 8'
+        {
+            const double alone = level ({ v }), withFlute = level ({ v, 5 });
+            std::printf ("info: Swell voice %d alone %.1f dB, with Flute 8' %.1f dB\n", v, alone, withFlute);
+            CHECK (withFlute > alone + 0.5, "adding Flute 8' makes Swell voice %d louder (%+.1f dB)", v, withFlute - alone);
+        }
+    }
+
+    // ------------------------------------------------ Clean: the power amp without saturation
+    {
+        auto render = [] (std::initializer_list<int> voices, bool clean)
+        {
+            Engine e; e.prepare (SR); Settings st; for (int v : voices) st.voice[v] = 1.0f;
+            st.clean = clean; st.master = 1.0f; e.setSettings (st);
+            for (int k = 0; k < 61; k += 2) e.noteOn (Engine::kUpper, k);
+            std::vector<float> x ((size_t) (0.5 * SR)); e.render (x.data(), (int) x.size());
+            return x;
+        };
+        const auto a = render ({ 2, 8, 10 }, true), b = render ({ 5, 6, 12 }, true), ab = render ({ 2, 8, 10, 5, 6, 12 }, true);
+        const auto abSat = render ({ 2, 8, 10, 5, 6, 12 }, false);
+        double err = 0, peakClean = 0, peakSat = 0;
+        for (size_t i = (size_t) (0.25 * SR); i < ab.size(); ++i) // after the switch's crossfade from the default
+        {
+            err = std::max (err, (double) std::fabs (ab[i] - (a[i] + b[i])));
+            peakClean = std::max (peakClean, (double) std::fabs (ab[i]));
+            peakSat = std::max (peakSat, (double) std::fabs (abSat[i]));
+        }
+        std::printf ("info: 31 keys, 6 tabs: peak %.3f clean, %.3f with saturation\n", peakClean, peakSat);
+        CHECK (err < 1.0e-4 * peakClean, "Clean output is linear: two registrations add up (max error %.2g of a %.1f peak)", err, peakClean);
+        CHECK (peakSat < 1.0 / 1.3 + 1.0e-4 && peakClean > peakSat * 1.1, "the saturation limits the peak; Clean does not");
+    }
+
+    // ------------------------------------------------ full polyphony cost
+    {
+        Engine e; e.prepare (SR);
+        Settings s; for (auto& v : s.voice) v = 1.0f;
+        s.pedBourdon = s.pedStringBass = true; s.s2gOn = true; s.aocOn = true; s.sustOn = true;
+        e.setSettings (s);
+        std::vector<float> buf (256);
+        // warm up with one note
+        e.noteOn (Engine::kUpper, 30);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < 375; ++i) e.render (buf.data(), 256); // 2 s
+        auto t1 = std::chrono::high_resolution_clock::now();
+        for (int k = 0; k < kNumKeys; ++k) { e.noteOn (Engine::kUpper, k); e.noteOn (Engine::kLower, k); }
+        e.noteOn (Engine::kPedal, 0);
+        auto t2 = std::chrono::high_resolution_clock::now();
+        float peak = 0;
+        for (int i = 0; i < 375; ++i) { e.render (buf.data(), 256); for (float x : buf) peak = std::max (peak, std::fabs (x)); }
+        auto t3 = std::chrono::high_resolution_clock::now();
+        const double one = std::chrono::duration<double> (t1 - t0).count();
+        const double all = std::chrono::duration<double> (t3 - t2).count();
+        std::printf ("info: 2 s of audio, all 41 voice tabs on: 1 key %.1f ms, all 122 keys + pedal %.1f ms (%.1f%% of real time)\n",
+                     one * 1000, all * 1000, all / 2.0 * 100);
+        CHECK (all < 1.0, "full polyphony renders faster than real time");
+        CHECK (peak <= 1.0f && peak > 0.05f, "output stays bounded with everything on (peak %.3f)", peak);
+    }
+
+    // ------------------------------------------------ demos
+    auto chord = [] (std::vector<Ev>& ev, double t0, double t1, int div, std::initializer_list<int> keys)
+    {
+        for (int k : keys) { ev.push_back ({ t0, div, k, true }); ev.push_back ({ t1, div, k, false }); }
+    };
+    auto sortEv = [] (std::vector<Ev>& ev) { std::stable_sort (ev.begin(), ev.end(), [] (const Ev& a, const Ev& b) { return a.t < b.t; }); };
+
+    {   // 1: Flute 8' + 4' scale, then Flute 16' over the lowest octave (foldback audible), sustain on
+        Engine e; e.prepare (SR); Settings s; s.voice[5] = 1; s.voice[12] = 1; s.sustOn = true; s.vibOn = true; e.setSettings (s);
+        std::vector<Ev> ev; double t = 0.2;
+        for (int k : { 24, 26, 28, 29, 31, 33, 35, 36 }) { ev.push_back ({ t, 0, k, true }); ev.push_back ({ t + 0.35, 0, k, false }); t += 0.4; }
+        sortEv (ev);
+        auto x = renderScore (e, ev, t + 1.5);
+        writeWav (outDir + "/demo1_flutes_sustain.wav", x);
+    }
+    {   // 2: strings and trumpet on the Swell, Diapason + Accomp on the Great, Bourdon pedal
+        Engine e; e.prepare (SR); Settings s;
+        s.voice[6] = 1; s.voice[8] = 1; s.voice[13] = 1; s.voice[kVoiceGreatBase + 2] = 1; s.voice[kVoiceAccomp] = 0.6f;
+        s.pedBourdon = s.pedStringBass = true; s.vibOn = true; s.swellVolFull = true; s.brillianceFull = true;
+        e.setSettings (s);
+        std::vector<Ev> ev;
+        chord (ev, 0.2, 1.6, 1, { 16, 19, 24 }); chord (ev, 0.2, 1.6, 2, { 0 }); chord (ev, 0.2, 0.9, 0, { 40 }); chord (ev, 0.9, 1.6, 0, { 43 });
+        chord (ev, 1.6, 3.0, 1, { 17, 21, 24 }); chord (ev, 1.6, 3.0, 2, { 5 }); chord (ev, 1.6, 2.3, 0, { 45 }); chord (ev, 2.3, 3.0, 0, { 41 });
+        chord (ev, 3.0, 4.6, 1, { 19, 23, 26 }); chord (ev, 3.0, 4.6, 2, { 7 }); chord (ev, 3.0, 4.6, 0, { 43, 47 });
+        sortEv (ev);
+        auto x = renderScore (e, ev, 5.5);
+        writeWav (outDir + "/demo2_full_registration.wav", x);
+    }
+    {   // 3: Chimes with long sustain
+        Engine e; e.prepare (SR); Settings s; s.voice[kVoiceChimes] = 1; s.sustOn = true; s.sustLong = true; e.setSettings (s);
+        std::vector<Ev> ev; double t = 0.2;
+        for (int k : { 48, 43, 45, 36 }) { ev.push_back ({ t, 0, k, true }); ev.push_back ({ t + 0.25, 0, k, false }); t += 1.0; }
+        sortEv (ev);
+        writeWav (outDir + "/demo3_chimes.wav", renderScore (e, ev, t + 2.5));
+    }
+    {   // 4: glide (Hawaiian guitar style) on Vibra-Harp
+        Engine e; e.prepare (SR); Settings s; s.voice[kVoiceEffectBase + 2] = 1; s.sustOn = true; s.vibOn = true; e.setSettings (s);
+        std::vector<float> out ((size_t) (4.0 * SR));
+        e.noteOn (0, 40); e.noteOn (0, 44);
+        size_t p = 0; auto run = [&] (double sec) { size_t n = (size_t) (sec * SR); e.render (out.data() + p, (int) n); p += n; };
+        run (0.8); e.setGlideSwitch (true); run (0.6); e.setGlideSwitch (false); run (1.2); e.noteOff (0, 40); e.noteOff (0, 44); run (1.4);
+        writeWav (outDir + "/demo4_glide.wav", out);
+    }
+
+    std::printf ("\n%s (%d failure%s)\n", failures == 0 ? "ALL TESTS PASSED" : "TESTS FAILED", failures, failures == 1 ? "" : "s");
+    return failures == 0 ? 0 : 1;
+}

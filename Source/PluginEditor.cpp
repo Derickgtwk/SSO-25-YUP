@@ -1,0 +1,1676 @@
+#include "PluginEditor.h"
+#include <cmath>
+#include <iterator>
+
+using namespace lowrey;
+namespace sc = skin::colours;
+using R = yup::Rectangle<float>;
+
+namespace dims
+{
+// Same console as the JUCE version: tabs and rails keep their size, everything is in base units.
+constexpr float stopW = 46, stopH = 108, rockW = 46, rockH = 86;
+constexpr float railGap = 3, railPadX = 4, railPadTop = 3, railPadBottom = 7;
+constexpr float groupGap = 8, rowGap = 6, silkH = 12, silkGap = 2, footH = 11, colGap = 12;
+constexpr float panelPadX = 14, panelPadTop = 8, panelPadBottom = 10;
+constexpr float frameX = 14, frameTop = 5, brandH = 36, frameBottom = 12, panelGap = 8;
+constexpr float tabMoveSeconds = 0.085f; // how long a tab takes to tip over
+} // namespace dims
+
+namespace
+{
+struct Look { yup::Color base, ink; float gloss; };
+
+Look lookFor (const TabDef& d, bool effect, bool great, bool rocker, float age)
+{
+    switch (d.colour)
+    {
+        case TabColour::Ivory:
+        {
+            const auto base = skin::mix (sc::ivory, sc::ivoryAged, age);
+            const auto ink = effect ? sc::inkEffect : ((great || rocker) ? sc::inkGreat : sc::inkSwell);
+            return { base, ink, 0.45f };
+        }
+        case TabColour::Bordo: return { sc::bordo, sc::inkLight, 0.85f };
+        case TabColour::Black: return { sc::black, sc::inkLight, 1.0f };
+        case TabColour::Slate: return { sc::slate, sc::inkLight, 0.85f };
+    }
+    return { sc::ivory, sc::inkGreat, 0.45f };
+}
+
+// a tablet seen in perspective: the end that swings away is narrower (insets per side)
+yup::Path tabletPath (R f, float r, float insetTop, float insetBottom)
+{
+    const float x0t = f.getX() + insetTop, x1t = f.getRight() - insetTop;
+    const float x0b = f.getX() + insetBottom, x1b = f.getRight() - insetBottom;
+    const float y0 = f.getY(), y1 = f.getBottom();
+    yup::Path p;
+    p.moveTo (x0t + r, y0);
+    p.lineTo (x1t - r, y0);
+    p.quadTo (x1t, y0 + r, x1t, y0);
+    p.lineTo (x1b, y1 - r);
+    p.quadTo (x1b - r, y1, x1b, y1);
+    p.lineTo (x0b + r, y1);
+    p.quadTo (x0b, y1 - r, x0b, y1);
+    p.lineTo (x0t, y0 + r);
+    p.quadTo (x0t + r, y0, x0t, y0);
+    p.close();
+    return p;
+}
+
+// A shape filled with a vertical gradient, clipped to the shape
+void fillV (yup::Graphics& g, const yup::Path& clip, R area, yup::Color top, float y0, yup::Color bottom, float y1)
+{
+    auto saved = g.saveState();
+    g.setClipPath (clip);
+    g.setFillColorGradient (skin::vgrad (top, y0, bottom, y1));
+    g.fillRect (area);
+}
+
+// the band of a soft reflection: transparent, then c at the middle, then transparent
+yup::ColorGradient band (yup::Color c, float y0, float y1)
+{
+    return yup::ColorGradient (yup::ColorGradient::Linear, {
+        yup::ColorGradient::ColorStop (c.withAlpha (0.0f), 0.0f, y0, 0.0f),
+        yup::ColorGradient::ColorStop (c, 0.0f, 0.5f * (y0 + y1), 0.5f),
+        yup::ColorGradient::ColorStop (c.withAlpha (0.0f), 0.0f, y1, 1.0f) });
+}
+
+yup::StringArray nameLines (const yup::String& name, const yup::Font& f, float spacing, float width)
+{
+    yup::StringArray lines;
+    const auto plain = name.removeCharacters ("-");
+    if (name.contains ("-") && skin::textWidth (plain, f, spacing) > width)
+    {
+        lines.add (name.upToFirstOccurrenceOf ("-", true, false));
+        lines.add (name.fromFirstOccurrenceOf ("-", false, false));
+    }
+    else if (! name.contains ("-") && skin::textWidth (name, f, spacing) > width && name.contains (" "))
+    {
+        lines.add (name.upToLastOccurrenceOf (" ", false, false));
+        lines.add (name.fromLastOccurrenceOf (" ", false, false));
+    }
+    else lines.add (plain);
+    return lines;
+}
+
+constexpr float kSqueezeBeforeWrap = 1.0f / 0.7f; // JUCE squeezes a line down to 70% before it wraps it
+
+bool isMenuClick (const yup::MouseEvent& e)
+{
+    return e.isRightButtonDown() || (e.isLeftButtonDown() && e.getModifiers().isControlDown() && yup::SystemStats::getOperatingSystemType() == yup::SystemStats::MacOSX);
+}
+
+yup::uint32 nowMs() { return yup::Time::getMillisecondCounter(); }
+} // namespace
+
+// ===================================================================================== TabButton
+
+TabButton::TabButton (const TabDef& d, bool isRocker, bool isEffect, bool isGreat)
+    : def (d), rocker (isRocker), effect (isEffect), great (isGreat)
+{
+    setTitle (tabName (d));
+    setPaintMargin (3.0f, 3.0f, 3.0f, 6.0f); // room for the soft shadows
+    const auto seed = (yup::uint32) yup::String (d.id).hashCode();
+    age = (float) (seed % 1000u) / 1000.0f * 0.4f;
+}
+
+void TabButton::mouseDown (const yup::MouseEvent& e)
+{
+    menuClick = isMenuClick (e);
+    if (menuClick) { if (onMenu) onMenu(); }
+    else if (onPress) onPress();
+}
+
+// Resting positions. Stop tablets: -1 level (off); 2 on: tipped down, the lower end swings in
+// while the top stays put; 0 upper end in, 1 lower end in (two-word tabs, which rock about the
+// middle). Rockers: 0 upper end in, 1 lower end in.
+int TabButton::modeForState (int state) const
+{
+    if (rocker) return state > 0 ? 1 : 0;
+    const bool two = *def.up != 0;
+    if (isAccompTab (def.id)) return state == 0 ? -1 : state - 1;
+    if (two) return state > 0 ? 1 : 0;
+    return state > 0 ? 2 : -1;
+}
+
+TabButton::Pose TabButton::poseFor (int mode) const
+{
+    const float w = getWidth(), h = getHeight();
+    Pose p;
+    switch (mode)
+    {
+        case 2:  p.insetBottom = w * 0.075f; p.liftBottom = h * 0.05f; p.shadeBottom = 0.70f; p.shadeBottomFrom = 0.30f;
+                 p.bandCentre = 0.10f; p.bandH = 0.24f; p.bandAlpha = 0.20f; p.bandAdd = 0.05f; p.glint = 0.3f; p.topEdge = 1.3f;
+                 p.shadowLift = 0.0f; break;
+        case 1:  p.insetBottom = w * 0.06f; p.liftBottom = h * 0.03f; p.shadeBottom = 0.55f; p.shadeBottomFrom = 0.50f;
+                 p.bandCentre = 0.14f; p.glint = 0.3f; p.shadowLift = 0.0f; p.label = 2; break;
+        case 0:  p.insetTop = w * 0.06f; p.dropTop = h * 0.03f; p.shadeTop = 0.55f; p.shadeTopTo = 0.50f;
+                 p.bandCentre = 0.66f; p.topEdge = 0.4f; p.label = 1; break;
+        default: break;
+    }
+    return p;
+}
+
+TabButton::Pose TabButton::lerp (const Pose& a, const Pose& b, float t)
+{
+    auto L = [t] (float x, float y) { return x + (y - x) * t; };
+    Pose p;
+    p.insetTop = L (a.insetTop, b.insetTop);           p.insetBottom = L (a.insetBottom, b.insetBottom);
+    p.dropTop = L (a.dropTop, b.dropTop);              p.liftBottom = L (a.liftBottom, b.liftBottom);
+    p.shadeTop = L (a.shadeTop, b.shadeTop);           p.shadeTopTo = a.shadeTop > 0 ? a.shadeTopTo : b.shadeTopTo;
+    p.shadeBottom = L (a.shadeBottom, b.shadeBottom);  p.shadeBottomFrom = a.shadeBottom > 0 ? a.shadeBottomFrom : b.shadeBottomFrom;
+    p.bandCentre = L (a.bandCentre, b.bandCentre);     p.bandH = L (a.bandH, b.bandH);
+    p.bandAlpha = L (a.bandAlpha, b.bandAlpha);        p.bandAdd = L (a.bandAdd, b.bandAdd);
+    p.glint = L (a.glint, b.glint);                    p.topEdge = L (a.topEdge, b.topEdge);
+    p.shadowLift = L (a.shadowLift, b.shadowLift);
+    p.label = t < 0.5f ? a.label : b.label;
+    return p;
+}
+
+void TabButton::jumpToState()
+{
+    shownMode = fromMode = modeForState (getState ? getState() : 0);
+    progress = 1.0f;
+    repaint();
+}
+
+bool TabButton::animate (float dt)
+{
+    const int target = modeForState (getState ? getState() : 0);
+    if (shownMode == -99) { jumpToState(); return false; }
+    if (target != shownMode)
+    {
+        // start from where the tablet is drawn now (it may still be moving)
+        fromMode = progress >= 0.5f ? shownMode : fromMode;
+        shownMode = target;
+        progress = fromMode == shownMode ? 1.0f : 0.0f;
+    }
+    if (progress >= 1.0f) return false;
+    progress = yup::jmin (1.0f, progress + dt / dims::tabMoveSeconds);
+    repaint();
+    return progress < 1.0f;
+}
+
+void TabButton::paint (yup::Graphics& g)
+{
+    if (shownMode == -99) shownMode = fromMode = modeForState (getState ? getState() : 0);
+    // ease in and out: the tablet starts and stops softly
+    const float t = progress * progress * (3.0f - 2.0f * progress);
+    if (rocker)
+    {
+        const float pos = fromMode + ((float) shownMode - (float) fromMode) * t;
+        paintRocker (g, pos);
+        return;
+    }
+    const auto pose = lerp (poseFor (fromMode), poseFor (shownMode), t);
+    paintTablet (g, pose, shownMode == -1 && t > 0.5f);
+}
+
+void TabButton::paintTablet (yup::Graphics& g, const Pose& p, bool)
+{
+    const auto look = lookFor (def, effect, great, rocker, age);
+    const float w = getWidth(), h = getHeight();
+    const float r = w * 0.12f;
+    const auto c = look.base;
+    const auto shade = skin::darker (c, 1.2f);
+    const R full (1.0f, 1.0f, w - 2.0f, h - 4.5f);
+    const R face = skin::edges (full.getX(), full.getY() + p.dropTop, full.getRight(), full.getBottom() - p.liftBottom);
+    const auto shape = tabletPath (face, r, p.insetTop, p.insetBottom);
+
+    // shadow: soft and long while the tablet stands out, tight once an end has swung in
+    skin::softShadow (g, shape, 0.0f, 0.8f + 2.4f * p.shadowLift, 1.2f + 3.0f * p.shadowLift, 0.30f + 0.12f * p.shadowLift);
+    skin::softShadow (g, shape, 0.0f, 0.6f + 0.9f * p.shadowLift, 0.8f, 0.45f + 0.15f * p.shadowLift);
+
+    // flat, even plastic, a touch darker towards the curled lower end
+    {
+        yup::ColorGradient body (yup::ColorGradient::Linear, {
+            yup::ColorGradient::ColorStop (skin::brighter (c, 0.04f), 0.0f, face.getY(), 0.0f),
+            yup::ColorGradient::ColorStop (skin::darker (c, 0.02f), 0.0f, face.getY() + face.getHeight() * 0.8f, 0.8f),
+            yup::ColorGradient::ColorStop (skin::darker (c, 0.10f), 0.0f, face.getBottom(), 1.0f) });
+        g.setFillColorGradient (body);
+        g.fillPath (shape);
+    }
+
+    {
+        auto saved = g.saveState();
+        g.setClipPath (shape);
+
+        // the end that has swung in falls into the shadow inside the console
+        if (p.shadeBottom > 0.001f)
+        {
+            const float from = face.getY() + face.getHeight() * p.shadeBottomFrom;
+            g.setFillColorGradient (skin::vgrad (shade.withAlpha (0.0f), from, shade.withAlpha (p.shadeBottom), face.getBottom()));
+            g.fillRect (skin::edges (face.getX(), from, face.getRight(), face.getBottom()));
+        }
+        if (p.shadeTop > 0.001f)
+        {
+            const float to = face.getY() + face.getHeight() * p.shadeTopTo;
+            g.setFillColorGradient (skin::vgrad (shade.withAlpha (p.shadeTop), face.getY(), shade.withAlpha (0.0f), to));
+            g.fillRect (skin::edges (face.getX(), face.getY(), face.getRight(), to));
+        }
+
+        // soft reflection of the light above: brighter and higher as the tablet tips down
+        const float bandH = face.getHeight() * p.bandH;
+        const float bandY = face.getY() + face.getHeight() * p.bandCentre - bandH * 0.5f;
+        g.setFillColorGradient (band (yup::Colors::white.withAlpha (yup::jlimit (0.0f, 1.0f, look.gloss * p.bandAlpha + p.bandAdd)), bandY, bandY + bandH));
+        g.fillRect ({ face.getX(), bandY, face.getWidth(), bandH });
+
+        // the curled lower end: a thin glint, then the edge turning away
+        const float ly = face.getBottom() - yup::jmax (2.5f, face.getHeight() * 0.03f);
+        g.setFillColorGradient (skin::vgrad (yup::Colors::white.withAlpha (0.0f), ly - 2.5f,
+                                             yup::Colors::white.withAlpha ((0.12f + 0.30f * look.gloss) * p.glint), ly));
+        g.fillRect ({ face.getX(), ly - 2.5f, face.getWidth(), 2.5f });
+        g.setFillColor (skin::darker (c, 0.5f).withAlpha (0.85f));
+        g.fillRect (skin::edges (face.getX(), ly + 0.5f, face.getRight(), face.getBottom()));
+
+        // fine top edge: the hinge end catches the light
+        g.setStrokeColor (yup::Colors::white.withAlpha (yup::jlimit (0.0f, 1.0f, (0.12f + 0.30f * look.gloss) * p.topEdge)));
+        g.setStrokeWidth (0.8f);
+        g.strokeLine (face.getX() + p.insetTop + r, face.getY() + 0.6f, face.getRight() - p.insetTop - r, face.getY() + 0.6f);
+    }
+
+    g.setStrokeColor (skin::darker (c, 0.8f).withAlpha (0.55f));
+    g.setStrokeWidth (0.6f);
+    g.strokePath (shape);
+    if (hover)
+    {
+        g.setFillColor (yup::Colors::white.withAlpha (0.05f));
+        g.fillPath (shape);
+    }
+
+    // the lettering follows the tablet: squeezed towards the end that swung away
+    auto saved = g.saveState();
+    const float sy = face.getHeight() / full.getHeight();
+    const float sx = (face.getWidth() - 1.6f * p.insetTop) / face.getWidth();
+    const float anchorY = p.dropTop > p.liftBottom ? face.getBottom() : face.getY();
+    g.addTransform (yup::AffineTransform::scaling (sx, sy, face.getCenterX(), anchorY));
+    paintLabel (g, full, (int) p.label);
+}
+
+// A rocker tab: it pivots about its middle and always has one end pressed in. pos 0: upper end
+// in, 1: lower end in, and in between while it rocks. The pressed end swings into the console:
+// narrower, shorter, in shadow. The other end stands out and shows the edge of the plastic.
+void TabButton::paintRocker (yup::Graphics& g, float pos)
+{
+    const auto look = lookFor (def, effect, great, rocker, age);
+    const float w = getWidth(), h = getHeight();
+    const float r = w * 0.11f;
+    const auto c = look.base;
+    const auto shade = skin::darker (c, 1.2f);
+    const float u = 1.0f - pos; // how far the upper end is in
+    const R full (1.0f, 1.5f, w - 2.0f, h - 5.0f);
+
+    const float inset = w * 0.055f, sink = h * 0.035f, edge = yup::jmax (2.5f, h * 0.035f);
+    const R face = skin::edges (full.getX(), full.getY() + sink * u, full.getRight(), full.getBottom() - sink * (1.0f - u));
+    const auto shape = tabletPath (face, r, inset * u, inset * (1.0f - u));
+
+    // the end that stands out casts its shadow down onto the rail
+    skin::softShadow (g, shape, 0.0f, 2.0f + 1.2f * u, 2.6f, 0.26f + 0.12f * u);
+    skin::softShadow (g, shape, 0.0f, 1.0f + 0.6f * u, 0.8f, 0.55f);
+
+    g.setFillColorGradient (skin::vgrad (skin::brighter (c, 0.04f), face.getY(), skin::darker (c, 0.08f), face.getBottom()));
+    g.fillPath (shape);
+
+    {
+        auto saved = g.saveState();
+        g.setClipPath (shape);
+        const float mid = face.getCenterY();
+
+        // the pressed half falls into the shadow inside the console
+        if (u > 0.001f)
+        {
+            const float to = mid + face.getHeight() * 0.04f;
+            g.setFillColorGradient (skin::vgrad (shade.withAlpha (0.62f * u), face.getY(), shade.withAlpha (0.0f), to));
+            g.fillRect (skin::edges (face.getX(), face.getY(), face.getRight(), to));
+        }
+        if (u < 0.999f)
+        {
+            const float from = mid - face.getHeight() * 0.04f;
+            g.setFillColorGradient (skin::vgrad (shade.withAlpha (0.0f), from, shade.withAlpha (0.62f * (1.0f - u)), face.getBottom()));
+            g.fillRect (skin::edges (face.getX(), from, face.getRight(), face.getBottom()));
+        }
+
+        // the half that stands out faces the light above: a broad, soft reflection on it
+        const float bandH = face.getHeight() * 0.30f;
+        const float bandY = face.getY() + face.getHeight() * (0.20f + 0.46f * u) - bandH * 0.5f;
+        g.setFillColorGradient (band (yup::Colors::white.withAlpha (look.gloss * 0.17f + 0.02f), bandY, bandY + bandH));
+        g.fillRect ({ face.getX(), bandY, face.getWidth(), bandH });
+
+        // the pivot: the two halves meet at a very slight angle
+        g.setFillColorGradient (skin::vgrad (yup::Colors::white.withAlpha (0.0f), mid - 1.5f, yup::Colors::white.withAlpha (0.05f + 0.07f * look.gloss), mid));
+        g.fillRect ({ face.getX(), mid - 1.5f, face.getWidth(), 1.5f });
+
+        // lower end out (upper in): its underside in shade, with a thin glint where it turns
+        if (u > 0.001f)
+        {
+            const float ly = face.getBottom() - edge;
+            g.setFillColorGradient (skin::vgrad (yup::Colors::white.withAlpha (0.0f), ly - 2.5f, yup::Colors::white.withAlpha ((0.10f + 0.30f * look.gloss) * u), ly));
+            g.fillRect ({ face.getX(), ly - 2.5f, face.getWidth(), 2.5f });
+            g.setFillColor (skin::darker (c, 0.55f).withAlpha (0.9f * u));
+            g.fillRect ({ face.getX(), ly + 0.5f, face.getWidth(), edge });
+            g.setStrokeColor (yup::Colors::white.withAlpha ((0.05f + 0.10f * look.gloss) * u));
+            g.setStrokeWidth (0.7f);
+            g.strokeLine (face.getX() + inset + r, face.getY() + 0.6f, face.getRight() - inset - r, face.getY() + 0.6f);
+        }
+        // upper end out (lower in): the top of the tablet faces the light, a bright rim of plastic
+        if (u < 0.999f)
+        {
+            const float v = 1.0f - u;
+            g.setFillColorGradient (skin::vgrad (skin::brighter (c, 0.35f).withAlpha (0.95f * v), face.getY(),
+                                                 skin::brighter (c, 0.10f).withAlpha (0.0f), face.getY() + edge + 1.5f));
+            g.fillRect (face.withHeight (edge + 1.5f));
+            g.setStrokeColor (yup::Colors::white.withAlpha ((0.18f + 0.40f * look.gloss) * v));
+            g.setStrokeWidth (0.9f);
+            g.strokeLine (face.getX() + r, face.getY() + 0.7f, face.getRight() - r, face.getY() + 0.7f);
+            g.setStrokeColor (yup::Colors::black.withAlpha (0.22f * v));
+            g.setStrokeWidth (0.6f);
+            g.strokeLine (face.getX() + 1.0f, face.getY() + edge + 1.0f, face.getRight() - 1.0f, face.getY() + edge + 1.0f);
+        }
+    }
+
+    g.setStrokeColor (skin::darker (c, 0.8f).withAlpha (0.55f));
+    g.setStrokeWidth (0.6f);
+    g.strokePath (shape);
+    if (hover)
+    {
+        g.setFillColor (yup::Colors::white.withAlpha (0.05f));
+        g.fillPath (shape);
+    }
+
+    auto saved = g.saveState();
+    const float sy = face.getHeight() / full.getHeight();
+    const float sx = (face.getWidth() - 1.2f * inset) / face.getWidth();
+    g.addTransform (yup::AffineTransform::scaling (sx, sy, face.getCenterX(), face.getY() + (face.getBottom() - face.getY()) * u));
+    paintLabel (g, full, u >= 0.5f ? 1 : 2);
+}
+
+// Printed lettering. For tabs that rock, state 1 = upper word engaged, 2 = lower word engaged.
+void TabButton::paintLabel (yup::Graphics& g, R face, int state)
+{
+    const auto look = lookFor (def, effect, great, rocker, age);
+    const auto ink = look.ink;
+    const bool two = *def.up != 0;
+    const auto area = face.reduced (2.5f, 0.0f);
+    const auto C = yup::Justification::center;
+
+    if (two && ! rocker)
+    {
+        // small word at the top, name, small word near the lower end
+        const float fsWord = 7.0f, fs = 7.8f;
+        const auto wf = skin::sans (fsWord);
+        const R top (area.getX(), area.getY() + face.getHeight() * 0.05f, area.getWidth(), fsWord + 3.0f);
+        const R bottom (area.getX(), area.getBottom() - face.getHeight() * 0.12f - (fsWord + 3.0f), area.getWidth(), fsWord + 3.0f);
+        g.setFillColor (ink.withAlpha (state == 1 ? 1.0f : 0.5f));
+        skin::text (g, yup::String (def.up).toUpperCase(), wf, top, C, 0.12f);
+        g.setFillColor (ink.withAlpha (state == 2 ? 1.0f : 0.5f));
+        skin::text (g, yup::String (def.dn).toUpperCase(), wf, bottom, C, 0.12f);
+
+        const auto nf = skin::sans (fs);
+        yup::StringArray lines;
+        lines.addTokens (yup::String (def.name).removeCharacters ("-"), " ", "");
+        if (*def.foot != 0) lines.add (def.foot);
+        float y = area.getY() + face.getHeight() * 0.20f;
+        g.setFillColor (ink);
+        for (auto& l : lines)
+        {
+            skin::text (g, l.toUpperCase(), nf, { area.getX(), y, area.getWidth(), fs + 1.8f }, C, 0.10f);
+            y += fs + 1.8f;
+        }
+        return;
+    }
+
+    if (two)
+    {
+        const float fsWord = 7.2f;
+        const auto wf = skin::sans (fsWord);
+        const R top (area.getX(), area.getY() + face.getHeight() * 0.06f, area.getWidth(), fsWord + 3.0f);
+        const R bottom (area.getX(), area.getBottom() - face.getHeight() * 0.07f - (fsWord + 3.0f), area.getWidth(), fsWord + 3.0f);
+        g.setFillColor (ink.withAlpha (state == 1 ? 1.0f : 0.42f));
+        skin::text (g, yup::String (def.up).toUpperCase(), wf, top, C, 0.06f);
+        g.setFillColor (ink.withAlpha (state == 2 ? 1.0f : 0.42f));
+        skin::text (g, yup::String (def.dn).toUpperCase(), wf, bottom, C, 0.06f);
+
+        // the name between them, on as many lines as it has words that do not fit together
+        const float fs = 7.6f;
+        const auto nf = skin::sans (fs);
+        yup::StringArray lines;
+        const auto name = yup::String (def.name).removeCharacters ("-").toUpperCase();
+        // like JUCE's drawFittedText: a name a little too wide stays on one line, squeezed
+        if (skin::textWidth (name, nf, 0.04f) <= area.getWidth() * kSqueezeBeforeWrap) lines.add (name);
+        else
+        {
+            // word wrap: as many words on a line as fit
+            yup::StringArray words;
+            words.addTokens (name, " ", "");
+            for (auto& wd : words)
+            {
+                if (! lines.isEmpty() && skin::textWidth (lines[lines.size() - 1] + " " + wd, nf, 0.04f) <= area.getWidth())
+                    lines.set (lines.size() - 1, lines[lines.size() - 1] + " " + wd);
+                else lines.add (wd);
+            }
+        }
+        if (*def.foot != 0) lines.add (def.foot);
+        const float lineH = fs + 1.6f;
+        float y = 0.5f * (top.getBottom() + bottom.getY()) - lineH * (float) lines.size() * 0.5f;
+        g.setFillColor (ink);
+        for (auto& l : lines)
+        {
+            skin::text (g, l, nf, { area.getX(), y, area.getWidth(), lineH }, C, 0.04f);
+            y += lineH;
+        }
+        return;
+    }
+
+    if (rocker)
+    {
+        // plain rocker (Swell Cancel, pedal tabs): name in the upper part
+        const float fs = 7.6f;
+        const auto nf = skin::sans (fs);
+        yup::StringArray lines;
+        lines.addTokens (yup::String (def.name).removeCharacters ("-").toUpperCase(), " ", "");
+        // join short words back together when they fit on one line
+        yup::StringArray joined;
+        for (auto& l : lines)
+        {
+            if (! joined.isEmpty() && skin::textWidth (joined[joined.size() - 1] + " " + l, nf, 0.04f) <= area.getWidth())
+                joined.set (joined.size() - 1, joined[joined.size() - 1] + " " + l);
+            else joined.add (l);
+        }
+        const float lineH = fs + 1.6f;
+        const float midY = area.getY() + face.getHeight() * (0.10f + 0.29f);
+        float y = midY - lineH * (float) joined.size() * 0.5f;
+        g.setFillColor (ink);
+        for (auto& l : joined)
+        {
+            skin::text (g, l, nf, { area.getX(), y, area.getWidth(), lineH }, C, 0.04f);
+            y += lineH;
+        }
+        return;
+    }
+
+    // stop tablet: small, widely spaced capitals in the upper part; effect keying lower down
+    const float fs = 7.8f;
+    const auto nf = skin::sans (fs);
+    const auto lines = nameLines (def.name, nf, 0.10f, area.getWidth());
+    float y = area.getY() + face.getHeight() * 0.12f;
+    g.setFillColor (ink);
+    for (auto& l : lines)
+    {
+        skin::text (g, l.toUpperCase(), nf, { area.getX(), y, area.getWidth(), fs + 1.8f }, C, 0.10f);
+        y += fs + 1.8f;
+    }
+    if (*def.foot != 0)
+        skin::text (g, def.foot, skin::sans (7.4f), { area.getX(), y, area.getWidth(), fs + 1.8f }, C, 0.06f, 0.6f);
+    if (*def.sub != 0)
+    {
+        // the keying printed on an effect tab, on up to three lines
+        const auto sf = skin::sans (6.6f);
+        yup::StringArray words, subLines;
+        const auto sub = yup::String (def.sub).toUpperCase();
+        words.addTokens (sub, " ", "");
+        if (skin::textWidth (sub, sf, 0.08f) <= area.getWidth() * kSqueezeBeforeWrap) words = { sub };
+        for (auto& wd : words)
+        {
+            if (! subLines.isEmpty() && skin::textWidth (subLines[subLines.size() - 1] + " " + wd, sf, 0.08f) <= area.getWidth())
+                subLines.set (subLines.size() - 1, subLines[subLines.size() - 1] + " " + wd);
+            else subLines.add (wd);
+        }
+        const float lineH = 7.6f;
+        float sy = area.getY() + face.getHeight() * 0.53f - lineH * (float) subLines.size() * 0.5f;
+        g.setFillColor (ink.withAlpha (0.9f));
+        for (auto& l : subLines)
+        {
+            skin::text (g, l, sf, { area.getX(), sy, area.getWidth(), lineH }, C, 0.08f);
+            sy += lineH;
+        }
+    }
+}
+
+// ===================================================================================== Piston
+
+void Piston::mouseDown (const yup::MouseEvent& e)
+{
+    menuClick = onMenu != nullptr && isMenuClick (e);
+    if (menuClick) { onMenu(); return; }
+    down = true;
+    if (onPress) onPress();
+    repaint();
+}
+
+void Piston::mouseUp (const yup::MouseEvent&)
+{
+    if (! menuClick && onRelease) onRelease();
+    menuClick = false;
+    down = false;
+    repaint();
+}
+
+void Piston::paint (yup::Graphics& g)
+{
+    auto b = getLocalBounds().reduced (2.0f);
+    b = b.withHeight (b.getHeight() - 2.0f);
+    const bool pressed = down || latched;
+
+    yup::Color c = skin::mix (sc::ivory, sc::ivoryAged, 0.15f), ink = sc::inkGreat;
+    float gloss = 0.45f;
+    if (style == Bordo) { c = sc::bordo; ink = sc::inkLight; gloss = 0.85f; }
+    if (style == Black) { c = sc::black; ink = sc::inkLight; gloss = 1.0f; }
+    if (latched) ink = yup::Color (0xfff2b45a); // lit legend
+
+    // bezel the button sits in
+    g.setFillColor (yup::Colors::black);
+    g.fillRoundedRect (skin::moved (b.enlarged (1.6f), 0.0f, 1.0f), 5.5f);
+
+    const auto face = pressed ? skin::moved (b, 0.0f, 1.5f) : b;
+    const float r = 3.5f;
+    yup::Path shape;
+    shape.addRoundedRectangle (face, r);
+    if (! pressed)
+    {
+        skin::softShadow (g, shape, 0.0f, 3.0f, 3.5f, 0.35f);
+        skin::softShadow (g, shape, 0.0f, 1.5f, 0.8f, 0.6f);
+    }
+    else skin::softShadow (g, shape, 0.0f, 0.8f, 0.8f, 0.5f);
+
+    {
+        yup::ColorGradient body (yup::ColorGradient::Linear, {
+            yup::ColorGradient::ColorStop (skin::brighter (c, 0.04f), 0.0f, face.getY(), 0.0f),
+            yup::ColorGradient::ColorStop (skin::darker (c, 0.02f), 0.0f, face.getY() + face.getHeight() * 0.8f, 0.8f),
+            yup::ColorGradient::ColorStop (skin::darker (c, 0.10f), 0.0f, face.getBottom(), 1.0f) });
+        g.setFillColorGradient (body);
+        g.fillPath (shape);
+    }
+
+    {
+        auto saved = g.saveState();
+        g.setClipPath (shape);
+        if (pressed)
+        {
+            g.setFillColor (yup::Colors::black.withAlpha (0.14f));
+            g.fillRect (face);
+        }
+        const float bandH = face.getHeight() * 0.62f;
+        const float bandY = face.getY() + face.getHeight() * (pressed ? 0.36f : 0.30f) - bandH * 0.5f;
+        g.setFillColorGradient (band (yup::Colors::white.withAlpha (gloss * (pressed ? 0.06f : 0.11f)), bandY, bandY + bandH));
+        g.fillRect ({ face.getX(), bandY, face.getWidth(), bandH });
+
+        const float ly = face.getBottom() - 2.5f;
+        const float edge = 0.12f + 0.30f * gloss;
+        g.setFillColorGradient (skin::vgrad (yup::Colors::white.withAlpha (0.0f), ly - 2.5f, yup::Colors::white.withAlpha (edge * (pressed ? 0.3f : 1.0f)), ly));
+        g.fillRect ({ face.getX(), ly - 2.5f, face.getWidth(), 2.5f });
+        g.setFillColor (skin::darker (c, 0.5f).withAlpha (0.85f));
+        g.fillRect (skin::edges (face.getX(), ly + 0.5f, face.getRight(), face.getBottom()));
+
+        g.setStrokeColor (yup::Colors::white.withAlpha (edge * (pressed ? 0.4f : 1.0f)));
+        g.setStrokeWidth (0.8f);
+        g.strokeLine (face.getX() + r, face.getY() + 0.6f, face.getRight() - r, face.getY() + 0.6f);
+    }
+
+    g.setStrokeColor (skin::darker (c, 0.8f).withAlpha (0.55f));
+    g.setStrokeWidth (0.6f);
+    g.strokePath (shape);
+    if (hover && ! pressed)
+    {
+        g.setFillColor (yup::Colors::white.withAlpha (0.05f));
+        g.fillPath (shape);
+    }
+
+    // a lit legend glows a little
+    if (latched)
+    {
+        g.setFillColor (ink.withAlpha (0.35f));
+        skin::text (g, text, skin::sans (9.5f), skin::moved (face.withHeight (face.getHeight() - 2.0f), 0.0f, 0.4f), yup::Justification::center, 0.08f);
+    }
+    // The arrows are drawn as triangles: the embedded Liberation fonts have no glyphs for them.
+    const yup::yup_wchar left = 0x25c0, right = 0x25b6, down = 0x25bc;
+    yup::String words = text;
+    yup::yup_wchar arrow = 0;
+    for (auto ch : { left, right, down })
+        if (words.containsChar (ch)) { arrow = ch; words = words.removeCharacters (yup::String::charToString (ch)).trim(); }
+
+    auto area = face.withHeight (face.getHeight() - 2.0f);
+    const auto font = skin::sans (words.isEmpty() ? 11.0f : 9.5f);
+    const float tri = 7.0f, gap = words.isEmpty() ? 0.0f : 6.0f;
+    const float wordsW = skin::textWidth (words, font, 0.08f);
+    const float total = wordsW + (arrow != 0 ? gap + tri : 0.0f);
+    const float x0 = area.getCenterX() - total * 0.5f;
+
+    g.setFillColor (ink);
+    if (words.isNotEmpty())
+        skin::text (g, words, font, area.withX (x0).withWidth (wordsW + 1.0f), yup::Justification::centerLeft, 0.08f);
+    if (arrow != 0)
+    {
+        const float ax = x0 + wordsW + gap, cy = area.getCenterY();
+        yup::Path p;
+        if (arrow == down)       { p.moveTo (ax, cy - 2.5f); p.lineTo (ax + tri, cy - 2.5f); p.lineTo (ax + tri * 0.5f, cy + 3.0f); }
+        else if (arrow == right) { p.moveTo (ax + 1.0f, cy - 4.0f); p.lineTo (ax + tri, cy); p.lineTo (ax + 1.0f, cy + 4.0f); }
+        else                     { p.moveTo (ax + tri - 1.0f, cy - 4.0f); p.lineTo (ax, cy); p.lineTo (ax + tri - 1.0f, cy + 4.0f); }
+        p.close();
+        g.fillPath (p);
+    }
+}
+
+// ===================================================================================== Fader
+
+float Fader::valueAt (float x) const
+{
+    return yup::jlimit (0.0f, 1.0f, (x - 6.0f) / yup::jmax (1.0f, getWidth() - 12.0f));
+}
+
+void Fader::mouseDown (const yup::MouseEvent& e)
+{
+    if (isMenuClick (e)) { if (onMenu) onMenu(); return; }
+    dragging = true;
+    if (onGesture) onGesture (true);
+    if (setValue) setValue (valueAt (e.getPosition().getX()));
+    repaint();
+}
+
+void Fader::mouseDrag (const yup::MouseEvent& e)
+{
+    if (! dragging) return;
+    if (setValue) setValue (valueAt (e.getPosition().getX()));
+    repaint();
+}
+
+void Fader::mouseUp (const yup::MouseEvent&)
+{
+    if (! dragging) return;
+    dragging = false;
+    if (onGesture) onGesture (false);
+}
+
+bool Fader::mouseWheel (const yup::MouseEvent&, const yup::MouseWheelData& wheel)
+{
+    if (getValue == nullptr || setValue == nullptr) return false;
+    const float d = wheel.getDeltaY() != 0.0f ? wheel.getDeltaY() : wheel.getDeltaX();
+    setValue (yup::jlimit (0.0f, 1.0f, getValue() + d * 0.05f));
+    repaint();
+    return true;
+}
+
+// a fader cut into the wood: dark groove, brass fill, ticks, ivory cap
+void Fader::paint (yup::Graphics& g)
+{
+    const auto b = getLocalBounds();
+    const float cy = b.getCenterY();
+    const float x0 = 6.0f, x1 = b.getWidth() - 6.0f;
+    const float pos = x0 + (x1 - x0) * (getValue ? getValue() : 0.0f);
+    const R groove (b.getX(), cy - 3.0f, b.getWidth(), 6.0f);
+
+    g.setFillColor (yup::Colors::white.withAlpha (0.25f));
+    g.fillRoundedRect (skin::moved (groove, 0.0f, 1.0f), 3.0f);
+    g.setFillColorGradient (skin::vgrad (yup::Color (0xff1a0f06), groove.getY(), yup::Color (0xff3a2412), groove.getBottom()));
+    g.fillRoundedRect (groove, 3.0f);
+
+    const auto inner = groove.reduced (1.0f);
+    const R fill (inner.getX(), inner.getY(), yup::jmax (0.0f, pos - inner.getX()), inner.getHeight());
+    g.setFillColorGradient (skin::vgrad (yup::Color (0xffd8a24a), fill.getY(), yup::Color (0xff8a5a1c), fill.getBottom()));
+    g.fillRoundedRect (fill, 2.0f);
+
+    g.setStrokeColor (sc::engrave.withAlpha (0.55f));
+    g.setStrokeWidth (1.0f);
+    for (int i = 0; i <= 10; ++i)
+    {
+        const float tx = std::floor (b.getX() + b.getWidth() * (float) i / 10.0f) + 0.5f;
+        g.strokeLine (tx, cy + 5.0f, tx, cy + (i % 5 == 0 ? 9.0f : 7.0f));
+    }
+
+    const R cap (pos - 6.0f, cy - 9.0f, 12.0f, 18.0f);
+    yup::Path capPath;
+    capPath.addRoundedRectangle (cap, 2.5f);
+    skin::softShadow (g, capPath, 0.8f, 1.8f, 2.0f, 0.55f);
+    g.setFillColorGradient (skin::vgrad (yup::Color (0xfffbf6ea), cap.getY(), yup::Color (0xffc9bea6), cap.getBottom()));
+    g.fillPath (capPath);
+    g.setStrokeColor (yup::Color (0xff8c8270));
+    g.setStrokeWidth (0.7f);
+    g.strokeRoundedRect (cap.reduced (0.4f), 2.5f);
+    g.setStrokeColor (yup::Color (0xff6f6656));
+    g.setStrokeWidth (1.0f);
+    for (int i = -1; i <= 1; ++i)
+    {
+        const float lx = std::floor (cap.getCenterX() + (float) i * 2.5f) + 0.5f;
+        g.strokeLine (lx, cap.getY() + 5.0f, lx, cap.getBottom() - 5.0f);
+    }
+}
+
+// ===================================================================================== Editor
+
+void LowreyAudioProcessorEditor::Menu::item (const yup::String& text, bool enabled, bool ticked, std::function<void()> fn)
+{
+    const int id = (*nextId)++;
+    menu->addItem (text, id, enabled, ticked);
+    if (fn) (*actions)[id] = std::move (fn);
+}
+
+void LowreyAudioProcessorEditor::Menu::header (const yup::String& text)
+{
+    menu->addItem (text, (*nextId)++, false, false);
+}
+
+LowreyAudioProcessorEditor::Menu LowreyAudioProcessorEditor::Menu::sub()
+{
+    Menu m;
+    m.menu = yup::PopupMenu::create();
+    m.actions = actions;
+    m.nextId = nextId;
+    return m;
+}
+
+LowreyAudioProcessorEditor::Menu LowreyAudioProcessorEditor::newMenu (yup::Component* target, yup::Point<float> at)
+{
+    menuActions.clear();
+    nextMenuId = 1;
+    yup::PopupMenu::Options options;
+    options.withParentComponent (this);
+    if (target != nullptr)
+        options.withRelativePosition (target, yup::PopupMenu::Placement::below());
+    else
+        options.withPosition (at);
+    Menu m;
+    m.menu = yup::PopupMenu::create (options);
+    m.actions = &menuActions;
+    m.nextId = &nextMenuId;
+    return m;
+}
+
+void LowreyAudioProcessorEditor::showMenu (Menu& m)
+{
+    yup::Component::SafePointer<LowreyAudioProcessorEditor> safe (this);
+    m.menu->show ([safe] (int id)
+    {
+        if (safe == nullptr || id <= 0) return;
+        const auto it = safe->menuActions.find (id);
+        if (it == safe->menuActions.end()) return;
+        auto fn = it->second; // a menu action may open another menu, which clears the map
+        fn();
+    });
+}
+
+LowreyAudioProcessorEditor::LowreyAudioProcessorEditor (LowreyAudioProcessor& p)
+    : proc (p)
+{
+    setOpaque (true);
+    setWantsKeyboardFocus (true);
+    addAndMakeVisible (surface);
+    surface.addAndMakeVisible (background);
+    buildTabs();
+    surface.addAndMakeVisible (display);
+
+    auto hoverFor = [this] (yup::Component& c, const yup::String& text)
+    {
+        return [this, &c, text] (bool in) { hoverChanged (&c, text, in); };
+    };
+
+    prevButton.onPress   = [this] { stepPreset (-1); };
+    nextButton.onPress   = [this] { stepPreset (1); };
+    browseButton.onPress = [this] { showPresetMenu (true); };
+    saveButton.onPress   = [this] { saveCurrentPreset(); };
+    loadButton.onPress   = [this] { loadPresetFromFile(); };
+    prevButton.onHover   = hoverFor (prevButton, "Previous preset (left arrow key).");
+    nextButton.onHover   = hoverFor (nextButton, "Next preset (right arrow key).");
+    browseButton.onHover = hoverFor (browseButton, "Preset list: factory and user presets, Init, Save As, Delete, presets folder. Clicking the display opens it too.");
+    saveButton.onHover   = hoverFor (saveButton, "Save the tabs into the current user preset (.fxp). A factory preset asks for a new file name.");
+    loadButton.onHover   = hoverFor (loadButton, "Load a preset file (.fxp) from any folder.");
+    for (auto* b : { &prevButton, &nextButton, &browseButton, &saveButton, &loadButton }) surface.addAndMakeVisible (*b);
+
+    glideButton.onPress   = [this] { proc.setPlain (kParamGlide, 1.0f); };
+    glideButton.onRelease = [this] { proc.setPlain (kParamGlide, 0.0f); };
+    glideButton.onMenu    = [this] { showParamMenu (kParamGlide, glideButton); };
+    glideButton.onHover   = hoverFor (glideButton, "Glide switch (toe switch): hold to bend the pitch. Also MIDI CC 64. Right-click: MIDI Learn.");
+    surface.addAndMakeVisible (glideButton);
+
+    cleanButton.onPress = [this] { proc.setPlain (kParamClean, proc.getPlain (kParamClean) > 0.5f ? 0.0f : 1.0f); };
+    cleanButton.onMenu  = [this] { showParamMenu (kParamClean, cleanButton); };
+    cleanButton.onHover = hoverFor (cleanButton, "Clean: switches off the saturation of the power amp, so full volume stays undistorted. Right-click: MIDI Learn.");
+    surface.addAndMakeVisible (cleanButton);
+
+    sizeButton.onPress = [this] { showSizeMenu(); };
+    sizeButton.onHover = hoverFor (sizeButton, "Console size. You can also drag the lower right corner, or use Ctrl/Cmd + and -.");
+    surface.addAndMakeVisible (sizeButton);
+
+    auto setupFader = [this, hoverFor] (Fader& f, const char* id, const yup::String& tip)
+    {
+        auto* prm = proc.param (id);
+        f.getValue = [prm] { return prm != nullptr ? prm->getNormalizedValue() : 0.0f; };
+        f.setValue = [prm] (float v) { if (prm != nullptr) prm->setValueNotifyingHost (prm->convertToDenormalizedValue (v)); };
+        f.onGesture = [prm] (bool begin) { if (prm == nullptr) return; if (begin) prm->beginChangeGesture(); else prm->endChangeGesture(); };
+        f.onReset = [this, id, &f] { if (auto* q = proc.param (id)) proc.setPlain (id, q->getDefaultValue()); f.repaint(); };
+        f.onMenu = [this, id, &f] { showParamMenu (id, f); };
+        f.onHover = hoverFor (f, tip);
+        surface.addAndMakeVisible (f);
+    };
+    setupFader (expressionFader, kParamExpression, "Expression (swell shoe). Also MIDI CC 11. Double-click: back to full. Right-click: MIDI Learn.");
+    setupFader (masterFader, kParamMaster, "Master volume. Double-click: back to the default. Right-click: MIDI Learn.");
+
+    bubble.setVisible (false);
+    addChildComponent (bubble);
+
+    layout();
+    for (auto& t : tabs) t->jumpToState();
+    skin::Textures::get().request (baseW, baseH);
+    timerCallback();
+    startTimerHz (60);
+}
+
+LowreyAudioProcessorEditor::~LowreyAudioProcessorEditor()
+{
+    stopTimer();
+}
+
+yup::Size<int> LowreyAudioProcessorEditor::getPreferredSize() const
+{
+    return { yup::jmax (1, baseW), yup::jmax (1, baseH) };
+}
+
+yup::Size<int> LowreyAudioProcessorEditor::getInitialSize() const
+{
+    const float s = proc.getUiScale() > 0.0f ? proc.getUiScale() : defaultScale();
+    return { yup::roundToInt ((float) baseW * s), yup::roundToInt ((float) baseH * s) };
+}
+
+float LowreyAudioProcessorEditor::defaultScale() const
+{
+    if (auto screen = yup::Desktop::getInstance()->getPrimaryScreen())
+    {
+        const auto a = screen->workArea;
+        float s = yup::jmin ((float) a.getWidth() * 0.8f / (float) baseW, (float) a.getHeight() * 0.8f / (float) baseH);
+        s = std::floor (s * 4.0f) / 4.0f;
+        return yup::jlimit (0.75f, 2.0f, s);
+    }
+    return 1.0f;
+}
+
+void LowreyAudioProcessorEditor::setScale (float s)
+{
+    s = yup::jlimit (kMinScale, kMaxScale, s);
+    setSize (yup::Size<float> ((float) baseW * s, (float) baseH * s));
+}
+
+void LowreyAudioProcessorEditor::resized()
+{
+    if (baseW <= 0) return;
+    // the console scales as a whole; if a host forces another aspect ratio it is centred
+    const float s = yup::jmin (getWidth() / (float) baseW, getHeight() / (float) baseH);
+    const float ox = (getWidth() - (float) baseW * s) * 0.5f, oy = (getHeight() - (float) baseH * s) * 0.5f;
+    surface.setBounds (0.0f, 0.0f, (float) baseW, (float) baseH);
+    surface.setTransform (yup::AffineTransform::scaling (s).translated (ox, oy));
+    proc.setUiScale (s);
+    bubble.setVisible (false);
+}
+
+void LowreyAudioProcessorEditor::paint (yup::Graphics& g)
+{
+    g.setFillColor (yup::Color (0xff120d08)); // only seen if a host forces another aspect ratio
+    g.fillAll();
+}
+
+yup::AudioParameter::Ptr LowreyAudioProcessorEditor::getParameterAt (yup::Point<float> position) const
+{
+    const float s = getScale();
+    const yup::Point<float> p (position.getX() / s, position.getY() / s);
+    auto ptr = [this] (const yup::String& id) -> yup::AudioParameter::Ptr
+    {
+        const int i = proc.paramIndex (id);
+        return i >= 0 ? proc.getParameters()[(size_t) i] : nullptr;
+    };
+    for (auto& t : tabs) if (t->getBounds().contains (p)) return ptr (t->paramID);
+    if (expressionFader.getBounds().contains (p)) return ptr (kParamExpression);
+    if (masterFader.getBounds().contains (p)) return ptr (kParamMaster);
+    if (glideButton.getBounds().contains (p)) return ptr (kParamGlide);
+    if (cleanButton.getBounds().contains (p)) return ptr (kParamClean);
+    return nullptr;
+}
+
+// ------------------------------------------------------------------------------- menus
+
+void LowreyAudioProcessorEditor::showSizeMenu()
+{
+    auto m = newMenu (&sizeButton);
+    const float cur = getScale();
+    for (float s : { 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f })
+        m.item (yup::String (yup::roundToInt (s * 100.0f)) + "%", true, std::abs (cur - s) < 0.02f, [this, s] { setScale (s); });
+    m.separator();
+    m.item ("Fit to screen", true, false, [this] { setScale (defaultScale()); });
+    showMenu (m);
+}
+
+// Right-click on a tab, a rocker or a control: MIDI Learn for that parameter, its learned
+// controls, and the DAW's own menu for the parameter where the host offers one.
+void LowreyAudioProcessorEditor::showParamMenu (const yup::String& paramID, yup::Component& from)
+{
+    auto* prm = proc.param (paramID);
+    const int idx = proc.paramIndex (paramID);
+    if (prm == nullptr || idx < 0) return;
+
+    auto m = newMenu (&from);
+    m.header (prm->getName());
+
+    const bool learning = proc.getMidiLearnParam() == idx;
+    m.item (learning ? "Cancel MIDI Learn" : "MIDI Learn: move a control or press a key", true, learning,
+            [this, idx, learning] { if (learning) proc.cancelMidiLearn(); else proc.startMidiLearn (idx); timerCallback(); });
+
+    const bool stepped = prm->isStepped();
+    for (int key : proc.getMidiKeys (idx))
+    {
+        auto sub = m.sub();
+        const bool toggle = proc.isMidiToggle (key);
+        sub.item (stepped ? "Switch: on from 64 up, or while the key is held" : "Follow the control", true, ! toggle,
+                  [this, key] { proc.setMidiToggle (key, false); });
+        sub.item (stepped ? "Toggle: every press flips it" : "Toggle: every press jumps between min and max", true, toggle,
+                  [this, key] { proc.setMidiToggle (key, true); });
+        sub.separator();
+        sub.item ("Forget this control", true, false, [this, key] { proc.forgetMidiKey (key); });
+        m.addSub ("Learned: " + LowreyAudioProcessor::midiKeyName (key), sub);
+    }
+
+    if (prm->getNumSteps() > 1 || ! stepped)
+        m.item ("Reset to default", true, false, [this, paramID] { if (auto* p = proc.param (paramID)) proc.setPlain (paramID, p->getDefaultValue()); });
+
+    if (auto* host = getHostContext())
+    {
+        m.separator();
+        const auto ptr = proc.getParameters()[(size_t) idx];
+        const auto at = from.getScreenPosition() - getScreenPosition();
+        yup::Component::SafePointer<LowreyAudioProcessorEditor> safe (this);
+        m.item ("DAW menu for this parameter...", true, false, [safe, host, ptr, at]
+        {
+            if (safe != nullptr) host->showParameterContextMenu (ptr, at);
+        });
+    }
+    showMenu (m);
+}
+
+// Right-click on the panel or the wood: everything MIDI that is not tied to one tab.
+void LowreyAudioProcessorEditor::showGlobalMenu (yup::Point<float> at)
+{
+    auto m = newMenu (nullptr, at);
+    m.header ("MIDI");
+
+    const int layoutChoice = yup::roundToInt (proc.getPlain (kParamMidiLayout));
+    auto layoutMenu = m.sub();
+    layoutMenu.item ("Ch 1 Swell / Ch 2 Great / Ch 3 Pedal", true, layoutChoice == 0, [this] { proc.setPlain (kParamMidiLayout, 0.0f); });
+    layoutMenu.item ("One channel, split at C4 (pedal below C2)", true, layoutChoice == 1, [this] { proc.setPlain (kParamMidiLayout, 1.0f); });
+    m.addSub ("Keyboard layout", layoutMenu);
+
+    if (proc.getMidiLearnParam() >= 0)
+        m.item ("Cancel MIDI Learn", true, true, [this] { proc.cancelMidiLearn(); timerCallback(); });
+
+    const auto keys = proc.getMidiKeys();
+    auto maps = m.sub();
+    maps.header ("Click one to forget it");
+    for (int key : keys)
+        if (auto* prm = proc.paramAt (proc.getMidiMapParam (key)))
+            maps.item (LowreyAudioProcessor::midiKeyName (key) + "  >  " + prm->getName() + (proc.isMidiToggle (key) ? "  (toggle)" : ""),
+                       true, false, [this, key] { proc.forgetMidiKey (key); });
+    m.addSub ("Learned controls (" + yup::String ((int) keys.size()) + ")", maps, ! keys.empty());
+    m.item ("Forget all learned controls", ! keys.empty(), false, [this] { proc.clearMidiMap(); showLcdMessage ("MIDI - all learned controls forgotten", 3000); });
+
+    m.separator();
+    m.header ("Right-click a tab or a control to learn a MIDI CC or note for it");
+    showMenu (m);
+}
+
+void LowreyAudioProcessorEditor::Background::mouseDown (const yup::MouseEvent& e)
+{
+    if (isMenuClick (e)) owner.showGlobalMenu (e.getPosition() * owner.getScale());
+}
+
+void LowreyAudioProcessorEditor::Display::mouseDown (const yup::MouseEvent& e)
+{
+    if (isMenuClick (e)) owner.showGlobalMenu ((e.getPosition() + getPosition()) * owner.getScale());
+    else owner.showPresetMenu (false);
+}
+
+void LowreyAudioProcessorEditor::showLcdMessage (const yup::String& text, int forMs)
+{
+    lcdMessage = text;
+    lcdMessageUntil = forMs > 0 ? nowMs() + (yup::uint32) forMs : 0;
+}
+
+bool LowreyAudioProcessorEditor::keyDown (const yup::KeyPress& key, const yup::Point<float>&)
+{
+    const auto c = key.getTextCharacter();
+    if (key.getModifiers().isCommandDown())
+    {
+        if (c == '+' || c == '=') { setScale (getScale() + 0.25f); return true; }
+        if (c == '-')             { setScale (getScale() - 0.25f); return true; }
+        return false;
+    }
+    if (key.getKey() == yup::KeyPress::leftKey)  { stepPreset (-1); return true; }
+    if (key.getKey() == yup::KeyPress::rightKey) { stepPreset (1);  return true; }
+
+    // In the standalone app, the computer keyboard plays the Swell from C4 (A W S E D F T G Y H U J K)
+    if (yup::AudioProcessor::getWrapperType() == yup::AudioPluginWrapperType::standalone)
+    {
+        static const char* row = "awsedftgyhujk";
+        const char lower = (char) std::tolower ((int) c);
+        if (const char* at = lower != 0 ? std::strchr (row, lower) : nullptr)
+        {
+            const int k = key.getKey();
+            if (heldNotes.count (k) == 0)
+            {
+                const int note = 24 + (int) (at - row); // engine key index: C4 is 24 keys above C2
+                heldNotes[k] = note;
+                proc.queueUiNote (Engine::kUpper, note, true);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LowreyAudioProcessorEditor::keyUp (const yup::KeyPress& key, const yup::Point<float>&)
+{
+    const auto it = heldNotes.find (key.getKey());
+    if (it == heldNotes.end()) return false;
+    proc.queueUiNote (Engine::kUpper, it->second, false);
+    heldNotes.erase (it);
+    return true;
+}
+
+void LowreyAudioProcessorEditor::stepPreset (int delta)
+{
+    proc.stepPreset (delta);
+    showLcdMessage ({});
+    timerCallback();
+}
+
+// ------------------------------------------------------------------------------- presets
+
+void LowreyAudioProcessorEditor::presetDone (bool ok, const yup::String& what, const yup::String& error)
+{
+    showLcdMessage (ok ? what : "NOT DONE: " + error, ok ? 2500 : 5000);
+    timerCallback();
+}
+
+void LowreyAudioProcessorEditor::showPresetMenu (bool fromButton)
+{
+    proc.refreshPresetList(); // files may have been added or removed outside the plugin
+    const auto& list = proc.getPresetList();
+    const int cur = proc.getPresetIndex();
+    auto load = [this] (int i)
+    {
+        return [this, i]
+        {
+            const auto& l = proc.getPresetList();
+            if (! yup::isPositiveAndBelow (i, (int) l.size())) return;
+            yup::String error;
+            const bool ok = l[(size_t) i].factory >= 0 ? proc.loadPreset (i) : proc.loadPresetFile (l[(size_t) i].file, error);
+            presetDone (ok, {}, error);
+        };
+    };
+
+    auto m = fromButton ? newMenu (&browseButton) : newMenu (&display);
+    m.item ("Init", true, false, [this] { proc.initPreset(); presetDone (true, {}, {}); });
+    m.header ("FACTORY");
+    // factory presets from a book go in a submenu per book; the one holding the current preset is ticked
+    struct Book { yup::String name; Menu menu; bool current = false; };
+    std::vector<Book> books;
+    for (int i = 0; i < (int) list.size(); ++i)
+    {
+        const auto& e = list[(size_t) i];
+        if (e.factory < 0) continue;
+        if (e.folder.isEmpty()) { m.item (e.name, true, i == cur, load (i)); continue; }
+        if (books.empty() || books.back().name != e.folder) books.push_back ({ e.folder, m.sub(), false });
+        books.back().menu.item (e.name, true, i == cur, load (i));
+        books.back().current = books.back().current || i == cur;
+    }
+    for (auto& b : books) m.addSub (b.current ? yup::String::fromUTF8 ("\xe2\x9c\x93 ") + b.name : b.name, b.menu);
+
+    std::map<yup::String, Menu> folders;
+    bool anyUser = false;
+    for (int i = 0; i < (int) list.size(); ++i)
+    {
+        const auto& e = list[(size_t) i];
+        if (e.factory >= 0) continue;
+        if (! anyUser) { m.header ("USER"); anyUser = true; }
+        if (e.folder.isEmpty()) m.item (e.name, true, i == cur, load (i));
+        else
+        {
+            if (folders.count (e.folder) == 0) folders.emplace (e.folder, m.sub());
+            folders.at (e.folder).item (e.name, true, i == cur, load (i));
+        }
+    }
+    for (auto& [name, sub] : folders) m.addSub (name, sub);
+    if (! anyUser) { m.header ("USER"); m.header ("(none yet: SAVE makes one)"); }
+
+    m.separator();
+    const bool isUser = proc.getPresetFile().existsAsFile();
+    m.item (isUser ? "Save \"" + proc.getPresetName() + "\"" : yup::String ("Save..."), true, false, [this] { saveCurrentPreset(); });
+    m.item ("Save As...", true, false, [this] { savePresetAs(); });
+    m.item ("Load from File...", true, false, [this] { loadPresetFromFile(); });
+    m.item (isUser ? "Delete \"" + proc.getPresetName() + "\"..." : yup::String ("Delete"), isUser, false, [this] { deleteCurrentPreset(); });
+    m.separator();
+    m.item ("Open Presets Folder", true, false, [this]
+    {
+        const auto folder = proc.getUserPresetFolder();
+        folder.createDirectory();
+        folder.startAsProcess();
+    });
+    showMenu (m);
+}
+
+void LowreyAudioProcessorEditor::saveCurrentPreset()
+{
+    const auto f = proc.getPresetFile();
+    if (! f.existsAsFile()) { savePresetAs(); return; }
+    yup::String error;
+    const bool ok = proc.savePresetFile (f, error);
+    presetDone (ok, "SAVED " + f.getFileNameWithoutExtension(), error);
+}
+
+void LowreyAudioProcessorEditor::savePresetAs()
+{
+    const auto folder = proc.getUserPresetFolder();
+    folder.createDirectory();
+    const auto start = proc.getPresetFile().existsAsFile() ? proc.getPresetFile()
+                                                            : folder.getChildFile (yup::File::createLegalFileName (proc.getPresetName()) + ".fxp");
+    chooser = yup::FileChooser::create ("Save preset", start, "*.fxp");
+    yup::Component::SafePointer<LowreyAudioProcessorEditor> safe (this);
+    chooser->browseForFileToSave ([safe] (bool success, const yup::Array<yup::File>& results)
+    {
+        if (safe == nullptr || ! success || results.isEmpty()) return;
+        const auto f = results.getFirst();
+        yup::String error;
+        const bool ok = safe->proc.savePresetFile (f, error);
+        safe->presetDone (ok, "SAVED " + f.getFileNameWithoutExtension(), error);
+    }, true);
+}
+
+void LowreyAudioProcessorEditor::loadPresetFromFile()
+{
+    const auto folder = proc.getUserPresetFolder();
+    chooser = yup::FileChooser::create ("Load preset", folder.isDirectory() ? folder : yup::File(), "*.fxp");
+    yup::Component::SafePointer<LowreyAudioProcessorEditor> safe (this);
+    chooser->browseForFileToOpen ([safe] (bool success, const yup::Array<yup::File>& results)
+    {
+        if (safe == nullptr || ! success || results.isEmpty()) return;
+        yup::String error;
+        const bool ok = safe->proc.loadPresetFile (results.getFirst(), error);
+        safe->presetDone (ok, {}, error);
+    });
+}
+
+void LowreyAudioProcessorEditor::deleteCurrentPreset()
+{
+    const auto f = proc.getPresetFile();
+    if (! f.existsAsFile()) return;
+    yup::Component::SafePointer<LowreyAudioProcessorEditor> safe (this);
+    yup::NativeMessageBox::create (yup::NativeMessageBox::Options()
+                                       .withTitle ("Delete preset")
+                                       .withMessage ("Move \"" + f.getFileName() + "\" to the bin?")
+                                       .withIcon (yup::DialogWindow::IconType::question)
+                                       .withButtons (yup::DialogWindow::ButtonSet::okCancel))
+        ->show ([safe, f] (int button)
+    {
+        if (safe == nullptr || button != yup::DialogWindow::okButtonId) return;
+        const bool ok = safe->proc.deleteUserPreset (f);
+        safe->presetDone (ok, "DELETED " + f.getFileNameWithoutExtension(), "cannot delete " + f.getFileName());
+    });
+}
+
+// ------------------------------------------------------------------------------- tabs
+
+void LowreyAudioProcessorEditor::buildTabs()
+{
+    auto add = [this] (const TabDef& d, bool rocker, bool fx, bool gr) -> TabButton*
+    {
+        auto t = std::make_unique<TabButton> (d, rocker, fx, gr);
+        const yup::String id (d.id);
+        auto* raw = t.get();
+        const int pedalLevel = pedalLevelOfTab (d.id);
+        t->paramID = pedalLevel >= 0 ? yup::String (kParamPedLevel) : id;
+        t->onMenu = [this, raw] { showParamMenu (raw->paramID, *raw); };
+
+        if (isAccompTab (d.id))
+        {
+            t->getState = [this, id] { return (int) std::lround (proc.getPlain (id)); };
+            t->onPress  = [this, id] { proc.setPlain (id, (float) (((int) std::lround (proc.getPlain (id)) + 1) % 3)); };
+            t->hint = "Accomp 8': click cycles Off, Soft, Med.";
+        }
+        else if (pedalLevel >= 0)
+        {
+            const int idx = pedalLevel;
+            t->getState = [this, idx] { return (int) std::lround (proc.getPlain (kParamPedLevel)) == idx ? 1 : 0; };
+            t->onPress  = [this, idx] { proc.setPlain (kParamPedLevel, (float) idx); };
+        }
+        else
+        {
+            t->getState = [this, id] { return proc.getPlain (id) > 0.5f ? 1 : 0; };
+            t->setOn    = [this, id] (bool on)
+            {
+                if ((proc.getPlain (id) > 0.5f) == on) return;
+                proc.setPlain (id, on ? 1.0f : 0.0f);
+            };
+            // press flips the tab; dragging on sets every tab you cross to the same position
+            t->onPress = [this, id, rocker]
+            {
+                const bool on = proc.getPlain (id) <= 0.5f;
+                proc.setPlain (id, on ? 1.0f : 0.0f);
+                sweep = on ? 1 : 0;
+                sweepRockers = rocker;
+            };
+            t->onDrag = [this] (const yup::MouseEvent& e)
+            {
+                if (sweep < 0) return;
+                const auto pos = e.withRelativePositionTo (&surface).getPosition();
+                for (auto& other : tabs)
+                    if (other->getBounds().contains (pos))
+                    {
+                        if (other->setOn && other->isRocker() == sweepRockers) other->setOn (sweep == 1);
+                        break;
+                    }
+            };
+            t->onRelease = [this] { sweep = -1; };
+
+            if (id.startsWith ("sw_solo") || id.startsWith ("gr_solo"))
+                t->hint = "Solo: no tone of its own. Raises the other tabs of its group by 8 dB.";
+            else if (id == "sw_tonecolor")
+                t->hint = "Tone Color 2 2/3': sounds only while Quint 5 1/3' is on.";
+            else if (*d.sub != 0)
+                t->hint = yup::String ("Switches on: ") + d.sub;
+        }
+        if (t->hint.isNotEmpty())
+            t->onHover = [this, raw] (bool in) { hoverChanged (raw, raw->hint, in); };
+        surface.addAndMakeVisible (*t);
+        tabs.push_back (std::move (t));
+        return raw;
+    };
+
+    auto group = [&] (const char* label, const TabDef* defs, int from, int to, bool rocker, bool fx, bool gr)
+    {
+        Group g; g.label = yup::String::fromUTF8 (label);
+        for (int i = from; i < to; ++i) g.tabs.push_back (add (defs[i], rocker, fx, gr));
+        return g;
+    };
+
+    swell.silk = "SWELL";
+    swell.groups = { group ("16'", kSwellTabs, 0, 4, false, false, false), group ("8'", kSwellTabs, 4, 11, false, false, false),
+                     group ("4'", kSwellTabs, 11, 14, false, false, false), group ("2'", kSwellTabs, 14, 16, false, false, false),
+                     group ("MUTATIONS", kSwellTabs, 16, kNumSwellTabs, false, false, false) };
+    effects.silk = "SPECIAL EFFECTS";
+    effects.groups = { group ("SUSTAIN / ATTACK", kEffectTabs, 0, kNumEffectSwitches, false, true, false),
+                       group ("EFFECT VOICES", kEffectTabs, kNumEffectSwitches, kNumEffectTabs, false, true, false) };
+    great.silk = "GREAT";
+    great.groups = { group ("8'", kGreatTabs, 0, 11, false, false, true), group ("4'", kGreatTabs, 11, kNumGreatTabs, false, false, true) };
+    vibGlide.silk = "VIBRATO - GLIDE";
+    vibGlide.groups = { group ("VIBRATO", kRockerTabs, 0, 3, true, false, false), group ("GLIDE", kRockerTabs, 3, kFirstControlRocker, true, false, false) };
+    controls.silk = "CONTROLS";
+    controls.groups = { group ("AUTO ORCH. (AOC)", kRockerTabs, kFirstControlRocker, 7, true, false, false),
+                        group ("SWELL TO GREAT - SWELL TREM - CANCEL", kRockerTabs, 7, 11, true, false, false),
+                        group ("VOLUME - TONE", kRockerTabs, 11, kFirstPedalRocker, true, false, false),
+                        group ("PEDAL", kRockerTabs, kFirstPedalRocker, kNumRockerTabs, true, false, false) };
+}
+
+float LowreyAudioProcessorEditor::groupWidth (const Group& g) const
+{
+    if (g.tabs.empty()) return 0;
+    const float w = g.tabs.front()->getWidth() > 0 ? g.tabs.front()->getWidth() : dims::stopW;
+    return (float) g.tabs.size() * w + ((float) g.tabs.size() - 1) * dims::railGap + 2 * dims::railPadX;
+}
+
+void LowreyAudioProcessorEditor::layout()
+{
+    using namespace dims;
+
+    for (auto* s : { &swell, &effects, &great })
+        for (auto& g : s->groups) for (auto* t : g.tabs) t->setSize (yup::Size<float> (stopW, stopH));
+    for (auto* s : { &vibGlide, &controls })
+        for (auto& g : s->groups) for (auto* t : g.tabs) t->setSize (yup::Size<float> (rockW, rockH));
+
+    auto sectionWidth = [this] (const Section& s, float gap)
+    {
+        float w = 0;
+        for (auto& g : s.groups) w += groupWidth (g);
+        return w + gap * ((float) s.groups.size() - 1);
+    };
+
+    const float presetMin = 5 * 34 + 4 * 6 + 20 + 230;
+    const float inner = yup::jmax (yup::jmax (sectionWidth (swell, groupGap), sectionWidth (effects, groupGap) + colGap + presetMin),
+                                   yup::jmax (sectionWidth (great, groupGap) + colGap + sectionWidth (vibGlide, groupGap), sectionWidth (controls, groupGap)));
+
+    const float rowH = silkH + silkGap + footH + 3 + railPadTop + stopH + railPadBottom;
+    const float lowerRowH = silkH + silkGap + footH + 3 + railPadTop + rockH + railPadBottom;
+    const float panelW = inner + 2 * panelPadX;
+    const float upperH = panelPadTop + 3 * rowH + 2 * rowGap + panelPadBottom;
+    const float lowerH = panelPadTop + lowerRowH + panelPadBottom;
+
+    baseW = (int) (panelW + 2 * frameX);
+    baseH = (int) (frameTop + brandH + upperH + panelGap + lowerH + frameBottom);
+    surface.setBounds (0.0f, 0.0f, (float) baseW, (float) baseH);
+    background.setBounds (0.0f, 0.0f, (float) baseW, (float) baseH);
+
+    brandArea  = { frameX, frameTop, panelW, brandH };
+    panelUpper = { frameX, frameTop + brandH, panelW, upperH };
+    panelLower = { frameX, panelUpper.getBottom() + panelGap, panelW, lowerH };
+
+    auto place = [&] (Section& s, R area, bool alignRight, bool spread)
+    {
+        s.area = area;
+        float x = area.getX();
+        const float total = sectionWidth (s, groupGap);
+        float gap = groupGap;
+        if (spread && s.groups.size() > 1) gap = std::floor ((area.getWidth() - (total - groupGap * ((float) s.groups.size() - 1))) / ((float) s.groups.size() - 1));
+        else if (alignRight) x = area.getRight() - total;
+
+        const float railY = area.getY() + silkH + silkGap + footH + 3;
+        for (auto& g : s.groups)
+        {
+            const float gw = groupWidth (g);
+            const float th = g.tabs.front()->getHeight();
+            g.rail = { x, railY, gw, railPadTop + th + railPadBottom };
+            float tx = x + railPadX;
+            for (auto* t : g.tabs) { t->setTopLeft ({ tx, railY + railPadTop }); tx += t->getWidth() + railGap; }
+            x += gw + gap;
+        }
+    };
+
+    const float left = panelUpper.getX() + panelPadX;
+    float y = panelUpper.getY() + panelPadTop;
+    place (swell, { left, y, inner, rowH }, false, false);
+    y += rowH + rowGap;
+
+    const float fxW = sectionWidth (effects, groupGap);
+    place (effects, { left, y, fxW, rowH }, false, false);
+    presetArea = { left + fxW + colGap, y, inner - fxW - colGap, rowH };
+    y += rowH + rowGap;
+
+    const float grW = sectionWidth (great, groupGap);
+    place (great, { left, y, grW, rowH }, false, false);
+    place (vibGlide, { left + grW + colGap, y, inner - grW - colGap, rowH }, true, false);
+
+    place (controls, { left, panelLower.getY() + panelPadTop, inner, lowerRowH }, false, true);
+
+    // preset box: arrows and BROWSE above SAVE and LOAD, the display to the right
+    presetBox = skin::edges (presetArea.getX(), presetArea.getY() + silkH + silkGap + 4, presetArea.getRight(), presetArea.getBottom());
+    auto box = presetBox.reduced (10.0f);
+    auto grid = box.removeFromLeft (5 * 34 + 4 * 6);
+    grid = grid.withSizeKeepingCenter (grid.getWidth(), 2 * 32 + 4);
+    auto row1 = grid.removeFromTop (32);
+    grid.removeFromTop (4);
+    auto row2 = grid;
+    prevButton.setBounds (row1.removeFromLeft (40));
+    row1.removeFromLeft (6);
+    nextButton.setBounds (row1.removeFromLeft (40));
+    row1.removeFromLeft (6);
+    browseButton.setBounds (row1);
+    saveButton.setBounds (row2.removeFromLeft ((row2.getWidth() - 6) / 2));
+    row2.removeFromLeft (6);
+    loadButton.setBounds (row2);
+    box.removeFromLeft (12);
+    lcdArea = box;
+    display.setBounds (lcdArea.enlarged (3.0f));
+
+    // brand bar: size, glide switch, expression, clean, master
+    auto bar = brandArea.reduced (2.0f, 4.0f);
+    bar.removeFromLeft (240);
+    auto right = bar.removeFromRight (676);
+    masterFader.setBounds (right.removeFromRight (120).withSizeKeepingCenter (120, 24));
+    masterLabel = right.removeFromRight (62);
+    right.removeFromRight (16);
+    cleanButton.setBounds (right.removeFromRight (64).withSizeKeepingCenter (64, 30));
+    right.removeFromRight (12);
+    expressionFader.setBounds (right.removeFromRight (170).withSizeKeepingCenter (170, 24));
+    expressionLabel = right.removeFromRight (90);
+    right.removeFromRight (16);
+    glideButton.setBounds (right.removeFromRight (78).withSizeKeepingCenter (78, 30));
+    right.removeFromRight (12);
+    sizeButton.setBounds (right.removeFromRight (50).withSizeKeepingCenter (50, 24));
+}
+
+// ------------------------------------------------------------------------------- display
+
+yup::String LowreyAudioProcessorEditor::lcdLine (int which) const
+{
+    yup::StringArray on;
+    auto isOn = [this] (const char* id) { return proc.getPlain (id) > 0.5f; };
+
+    if (which == 0) for (auto& t : kSwellTabs) { if (isOn (t.id)) on.add (tabName (t)); }
+    if (which == 1) for (auto& t : kEffectTabs) { if (isOn (t.id)) on.add (*t.up != 0 ? tabName (t) + " " + t.dn : tabName (t)); }
+    if (which == 2)
+        for (auto& t : kGreatTabs)
+        {
+            if (isAccompTab (t.id))
+            {
+                const int a = (int) std::lround (proc.getPlain (t.id));
+                if (a > 0) on.add (tabName (t) + " " + (a == 1 ? t.up : t.dn));
+            }
+            else if (isOn (t.id)) on.add (tabName (t));
+        }
+    if (which == 3)
+    {
+        auto shortName = [] (const yup::String& n)
+        {
+            if (n.startsWith ("Swell to Great")) return yup::String ("S>G");
+            if (n.startsWith ("Swell Trem")) return yup::String ("Sw Trem");
+            if (n.startsWith ("Swell Cancel")) return yup::String ("Sw Cancel");
+            if (n.startsWith ("Trem. Vibrato")) return yup::String ("Trem");
+            if (n.startsWith ("Auto Orch.")) return yup::String ("AOC");
+            return n;
+        };
+        for (auto& t : kRockerTabs)
+        {
+            if (pedalLevelOfTab (t.id) >= 0) continue;
+            if (isOn (t.id)) on.add (*t.up != 0 ? shortName (t.name) + " " + t.dn : shortName (t.name));
+        }
+        static const char* lv[] = { "Ped Soft", "Ped Med.", "Ped Full" };
+        on.add (lv[yup::jlimit (0, 2, (int) std::lround (proc.getPlain (kParamPedLevel)))]);
+    }
+    return on.isEmpty() ? yup::String ("-") : on.joinIntoString (" . ");
+}
+
+yup::StringArray LowreyAudioProcessorEditor::lcdText() const
+{
+    yup::StringArray lines;
+    yup::String head = lcdMessage, where;
+    if (head.isEmpty())
+    {
+        head = proc.getPresetName() + (proc.isPresetModified() ? " *" : "");
+        const int i = proc.getPresetIndex();
+        const auto& list = proc.getPresetList();
+        if (i >= 0) where = (list[(size_t) i].factory >= 0 ? "FACTORY " : "USER ") + yup::String (i + 1) + "/" + yup::String ((int) list.size());
+        else if (proc.getPresetFile() != yup::File()) where = "FILE";
+    }
+    lines.add (head);
+    for (int i = 0; i < 4; ++i) lines.add (lcdLine (i));
+    lines.add (where);
+    return lines;
+}
+
+void LowreyAudioProcessorEditor::hoverChanged (yup::Component* c, const yup::String& text, bool entered)
+{
+    if (entered) { hovered = c; hoveredText = text; hoverSince = nowMs(); }
+    else if (hovered == c) { hovered = nullptr; bubble.setVisible (false); }
+}
+
+void LowreyAudioProcessorEditor::Bubble::paint (yup::Graphics& g)
+{
+    const auto r = getLocalBounds().reduced (1.0f);
+    yup::Path p;
+    p.addRoundedRectangle (r, 4.0f);
+    g.setFillColor (yup::Color (0xfff3ecdc));
+    g.fillPath (p);
+    g.setStrokeColor (yup::Color (0xff8c8270));
+    g.setStrokeWidth (1.0f);
+    g.strokePath (p);
+    g.setFillColor (sc::inkGreat);
+    yup::StyledText st;
+    {
+        auto m = st.startUpdate();
+        m.setMaxSize ({ r.getWidth() - 18.0f, 0.0f });
+        m.setWrap (yup::StyledText::wrap);
+        m.setVerticalAlign (yup::StyledText::middle);
+        m.appendText (textToShow, skin::sans (13.0f, false));
+    }
+    g.fillFittedText (st, r.reduced (9.0f, 6.0f));
+}
+
+void LowreyAudioProcessorEditor::timerCallback()
+{
+    // the frame clock for the tab animations
+    const double now = yup::Time::getMillisecondCounterHiRes() * 0.001;
+    const float dt = lastFrame > 0.0 ? (float) yup::jlimit (0.0, 0.1, now - lastFrame) : 0.0f;
+    lastFrame = now;
+
+    // the textures arrive from their thread: redraw the console once with them
+    if (! texturesShown && skin::Textures::get().ready())
+    {
+        texturesShown = true;
+        background.repaint();
+    }
+
+    // MIDI learn feedback on the display
+    const int learned = proc.takeLearnedKey();
+    const int learning = proc.getMidiLearnParam();
+    if (learned >= 0)
+    {
+        yup::String name;
+        if (auto* prm = proc.paramAt (proc.getMidiMapParam (learned))) name = prm->getName();
+        showLcdMessage ("LEARNED " + LowreyAudioProcessor::midiKeyName (learned) + " > " + name, 4000);
+        showingLearn = false;
+    }
+    else if (learning >= 0)
+    {
+        if (auto* prm = proc.paramAt (learning)) lcdMessage = "MIDI LEARN " + prm->getName() + ": move a control";
+        lcdMessageUntil = 0;
+        showingLearn = true;
+    }
+    else if (showingLearn) { showLcdMessage ({}); showingLearn = false; }
+    if (lcdMessageUntil != 0 && nowMs() > lcdMessageUntil) showLcdMessage ({});
+
+    cleanButton.setLatched (proc.getPlain (kParamClean) > 0.5f);
+    for (auto& t : tabs) t->animate (dt);
+    expressionFader.repaint();
+    masterFader.repaint();
+
+    // the help bubble, after the pointer has rested on a control for a moment
+    if (hovered != nullptr && ! bubble.isVisible() && nowMs() - hoverSince > 900)
+    {
+        const float s = getScale();
+        const auto b = hovered->getBounds();
+        const float w = 300.0f, h = 30.0f + 16.0f * std::floor (skin::textWidth (hoveredText, skin::sans (13.0f, false)) / 270.0f);
+        float x = (b.getCenterX() + 18.0f) * s, yy = (b.getBottom() + 4.0f) * s;
+        if (x + w > getWidth()) x = (b.getCenterX() - 18.0f) * s - w;
+        if (yy + h > getHeight()) yy = b.getY() * s - h - 4.0f;
+        bubble.textToShow = hoveredText;
+        bubble.setBounds (yup::jmax (0.0f, x), yup::jmax (0.0f, yy), w, h);
+        bubble.setVisible (true);
+        bubble.toFront (false);
+        bubble.repaint();
+    }
+
+    auto text = lcdText();
+    if (text != lastLcd) { lastLcd = std::move (text); display.repaint(); }
+}
+
+void LowreyAudioProcessorEditor::paintBackground (yup::Graphics& g)
+{
+    auto& tex = skin::Textures::get();
+    const R all (0.0f, 0.0f, (float) baseW, (float) baseH);
+
+    // cabinet wood
+    if (tex.ready()) g.drawImage (tex.wood(), all);
+    else skin::drawWoodFallback (g, all);
+    skin::drawLacquer (g, all);
+
+    // name and controls on the top rail
+    const auto brand = brandArea;
+    skin::drawEngraved (g, "SSO-25", { brand.getX() + 6.0f, brand.getY(), 150.0f, brand.getHeight() }, skin::sans (20.0f), yup::Justification::centerLeft, 0.42f);
+    skin::drawEngraved (g, "derickgtwk", { brand.getX() + 139.0f, brand.getY() + 2.0f, 130.0f, brand.getHeight() }, skin::sans (10.0f, false), yup::Justification::centerLeft, 0.35f);
+    skin::drawEngraved (g, "EXPRESSION", expressionLabel, skin::sans (9.5f), yup::Justification::centerRight, 0.15f);
+    skin::drawEngraved (g, "MASTER", masterLabel, skin::sans (9.5f), yup::Justification::centerRight, 0.15f);
+
+    const auto* metal = tex.ready() ? &tex.metal() : nullptr;
+    skin::drawPanel (g, panelUpper, metal, all);
+    skin::drawPanel (g, panelLower, metal, all);
+
+    for (auto* s : { &swell, &effects, &great, &vibGlide, &controls })
+    {
+        skin::drawSilk (g, s->silk, s->area.withHeight (dims::silkH));
+        for (auto& grp : s->groups)
+        {
+            g.setFillColor (sc::silk.withAlpha (0.9f));
+            skin::text (g, grp.label, skin::sans (8.6f, false), { grp.rail.getX() + 3.0f, grp.rail.getY() - dims::footH - 3.0f, grp.rail.getWidth() + 200.0f, dims::footH },
+                        yup::Justification::bottomLeft, 0.18f, 1.0f);
+            skin::drawSlot (g, grp.rail);
+        }
+    }
+
+    // preset box
+    skin::drawSilk (g, "PRESETS", presetArea.withHeight (dims::silkH));
+    const auto box = presetBox;
+    g.setFillColor (yup::Color (0xff080707));
+    g.fillRoundedRect (box, 4.0f);
+    g.setFillColorGradient (skin::vgrad (yup::Colors::black, box.getY(), yup::Colors::black.withAlpha (0.0f), box.getY() + 8.0f));
+    g.fillRoundedRect (box, 4.0f);
+    g.setStrokeColor (yup::Colors::white.withAlpha (0.06f));
+    g.setStrokeWidth (1.0f);
+    g.strokeRoundedRect (box.reduced (0.5f), 4.0f);
+}
+
+void LowreyAudioProcessorEditor::paintDisplay (yup::Graphics& g)
+{
+    const auto r = R (3.0f, 3.0f, lcdArea.getWidth(), lcdArea.getHeight());
+    g.setFillColor (yup::Color (0xff020202));
+    g.fillRoundedRect (r.enlarged (2.5f), 4.5f);
+    g.setFillColorGradient (skin::vgrad (yup::Color (0xff1c1106), r.getY(), sc::lcdBg, r.getBottom()));
+    g.fillRoundedRect (r, 3.0f);
+
+    auto text = r.reduced (10.0f, 7.0f);
+    const float lineH = text.getHeight() / 5.0f;
+    const auto font = skin::mono (11.5f);
+    static const char* labels[] = { "SWL", "EFX", "GRT", "CTL" };
+    const auto L = yup::Justification::centerLeft;
+
+    // phosphor: a soft glow under each lit line, then the line itself
+    auto glowLine = [&g, &font, L] (const yup::String& s, R row)
+    {
+        g.setFillColor (sc::lcd.withAlpha (0.22f));
+        skin::text (g, s, font, { row.getX() - 0.6f, row.getY() + 0.6f, row.getWidth() + 1.2f, row.getHeight() }, L, 0.0f, 1.0f);
+        g.setFillColor (sc::lcd);
+        skin::text (g, s, font, row, L, 0.0f, 1.0f);
+    };
+    auto clipped = [&font] (const yup::String& s, float width)
+    {
+        if (skin::textWidth (s, font) <= width) return s;
+        yup::String t = s;
+        while (t.isNotEmpty() && skin::textWidth (t + yup::String::fromUTF8 ("\xe2\x80\xa6"), font) > width) t = t.dropLastCharacters (1);
+        return t + yup::String::fromUTF8 ("\xe2\x80\xa6");
+    };
+
+    {
+        auto saved = g.saveState();
+        g.setClipPath (r.reduced (6.0f, 3.0f));
+        for (int i = 0; i < lastLcd.size() && i < 5; ++i)
+        {
+            auto row = text.removeFromTop (lineH);
+            if (i == 0)
+            {
+                if (lastLcd.size() > 5 && lastLcd[5].isNotEmpty())
+                {
+                    const auto small = skin::mono (9.5f);
+                    const float w = skin::textWidth (lastLcd[5], small) + 4.0f;
+                    g.setFillColor (sc::lcdDim);
+                    skin::text (g, lastLcd[5], small, row.removeFromRight (w), yup::Justification::centerRight, 0.0f, 1.0f);
+                    row.removeFromRight (8.0f);
+                }
+                glowLine (clipped (lastLcd[0], row.getWidth()), row);
+                continue;
+            }
+            g.setFillColor (sc::lcdDim);
+            skin::text (g, labels[i - 1], font, row.removeFromLeft (34.0f), L, 0.0f, 1.0f);
+            glowLine (clipped (lastLcd[i], row.getWidth()), row);
+        }
+    }
+
+    // glass
+    yup::ColorGradient glass (yup::Colors::white.withAlpha (0.07f), r.getX(), r.getY(), yup::Colors::white.withAlpha (0.0f),
+                              r.getX() + r.getWidth() * 0.35f, r.getY() + r.getHeight() * 0.7f);
+    g.setFillColorGradient (glass);
+    g.fillRoundedRect (r, 3.0f);
+    g.setStrokeColor (yup::Colors::black);
+    g.setStrokeWidth (1.0f);
+    g.strokeRoundedRect (r, 3.0f);
+}

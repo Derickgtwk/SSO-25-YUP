@@ -1,0 +1,658 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+using namespace lowrey;
+
+namespace
+{
+// the parameter name: a two-label tab adds its labels, "Vibrato (Light/Heavy)"
+yup::String prettyName (const TabDef& t)
+{
+    auto n = tabName (t);
+    if (*t.up != 0) n << " (" << t.up << "/" << t.dn << ")";
+    return n;
+}
+
+yup::AudioBusLayout makeBusLayout()
+{
+    return yup::AudioBusLayout ({}, { yup::AudioBus ("Output", yup::AudioBus::Type::Audio, yup::AudioBus::Direction::Output, 2) });
+}
+} // namespace
+
+// ------------------------------------------------------------------------- parameters
+
+void LowreyAudioProcessor::addParameters()
+{
+    // Same IDs and the same order as the JUCE version, grouped the same way (module path).
+    auto add = [this] (yup::AudioParameterBuilder b, const char* group)
+    {
+        auto p = b.withHostID ((yup::uint32) (1000 + paramList.size())).withModulePath (group).build();
+        paramIndexById[p->getID()] = (int) paramList.size();
+        paramList.push_back (p);
+        addParameter (p);
+    };
+    auto choice = [] (const yup::String& id, const yup::String& name, yup::StringArray names, int def)
+    {
+        return yup::AudioParameterBuilder {}
+            .withID (id).withName (name)
+            .withRange (yup::NormalisableRange<float> (0.0f, (float) (names.size() - 1), 1.0f))
+            .withDefault ((float) def).withStepped (true).withEnum (true)
+            .withValueToString ([names] (float v) { return names[yup::jlimit (0, names.size() - 1, yup::roundToInt (v))]; })
+            .withStringToValue ([names] (const yup::String& s) { return (float) yup::jmax (0, names.indexOf (s.trim(), true)); });
+    };
+    auto tab = [&] (const TabDef& t, const yup::String& prefix)
+    {
+        // a two-label tab shows its labels as values (Light / Heavy), a plain tab shows Off / On
+        const yup::String up (*t.up != 0 ? t.up : "Off"), dn (*t.dn != 0 ? t.dn : "On");
+        return choice (t.id, prefix + prettyName (t), { up, dn }, 0);
+    };
+
+    for (auto& t : kSwellTabs) add (tab (t, "Swell "), "Swell");
+    for (auto& t : kEffectTabs) add (tab (t, "Effect "), "Special Effects");
+    for (auto& t : kGreatTabs)
+    {
+        if (isAccompTab (t.id)) add (choice (t.id, "Great Accomp 8'", { "Off", "Soft", "Med." }, 0), "Great");
+        else                    add (tab (t, "Great "), "Great");
+    }
+    for (int i = 0; i < kNumRockerTabs; ++i)
+    {
+        const auto& t = kRockerTabs[i];
+        if (pedalLevelOfTab (t.id) >= 0) continue;
+        add (tab (t, ""), i < kFirstControlRocker ? "Vibrato - Glide" : (i < kFirstPedalRocker ? "Controls" : "Pedal"));
+    }
+    add (choice (kParamPedLevel, "Pedal Volume", { "Soft", "Med.", "Full" }, 1), "Pedal");
+
+    auto plain = [] (const char* id, const char* name, float lo, float hi, float def)
+    {
+        return yup::AudioParameterBuilder {}.withID (id).withName (name).withRange (lo, hi).withDefault (def);
+    };
+    add (choice (kParamGlide, "Glide Switch", { "Off", "On" }, 0), "Global");
+    add (plain (kParamExpression, "Expression", 0.0f, 1.0f, 1.0f), "Global");
+    add (plain (kParamMaster, "Master Volume", 0.0f, 1.0f, 0.7f), "Global");
+    add (plain (kParamTune, "Tuning (cents)", -50.0f, 50.0f, 0.0f), "Global");
+    add (choice (kParamMidiLayout, "MIDI Layout", { "Ch 1 Swell / Ch 2 Great / Ch 3 Pedal", "One channel, split at C4" }, 0), "Global");
+    add (choice (kParamClean, "Clean (no saturation)", { "Off", "On" }, 0), "Global");
+}
+
+yup::AudioParameter* LowreyAudioProcessor::param (const yup::String& id) const
+{
+    const auto it = paramIndexById.find (id);
+    return it != paramIndexById.end() ? paramList[(size_t) it->second].get() : nullptr;
+}
+
+int LowreyAudioProcessor::paramIndex (const yup::String& id) const
+{
+    const auto it = paramIndexById.find (id);
+    return it != paramIndexById.end() ? it->second : -1;
+}
+
+float LowreyAudioProcessor::getPlain (const yup::String& id) const
+{
+    if (auto* p = param (id)) return p->getValue();
+    return 0.0f;
+}
+
+void LowreyAudioProcessor::setPlain (const yup::String& id, float plain)
+{
+    if (auto* p = param (id))
+    {
+        if (p->getValue() == plain) return;
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (plain);
+        p->endChangeGesture();
+    }
+}
+
+LowreyAudioProcessor::LowreyAudioProcessor()
+    : yup::AudioProcessor (YupPlugin_Name, makeBusLayout())
+{
+    addParameters();
+
+    auto P = [this] (const char* id)
+    {
+        auto* v = param (id);
+        jassert (v != nullptr); // every id used here must exist in addParameters()
+        return v;
+    };
+    for (int v = 0; v < kNumVoices; ++v) ap.voice[v] = P (voiceTabId (v));
+    ap.sustOn = P ("fx_sust_on");          ap.sustLong = P ("fx_sust_long");     ap.attackSlow = P ("fx_attack_slow");
+    ap.vibOn = P ("vib_on");               ap.vibHeavy = P ("vib_heavy");        ap.vibFast = P ("vib_fast");
+    ap.glideVibrato = P ("glide_vibrato"); ap.glideAuto = P ("glide_auto");
+    ap.aocOn = P ("aoc_on");               ap.aocFull = P ("aoc_full");
+    ap.s2gOn = P ("s2g_on");               ap.s2gFull = P ("s2g_full");
+    ap.swellTrem = P ("swell_trem");       ap.swellCancel = P ("swell_cancel");
+    ap.swellVolFull = P ("swell_vol_full"); ap.greatVolFull = P ("great_vol_full");
+    ap.organVolSolo = P ("organ_vol_solo"); ap.brillianceFull = P ("brilliance_full");
+    ap.pedBourdon = P ("ped_bourdon16");   ap.pedStringBass = P ("ped_stringbass8");
+    ap.pedSustOn = P ("ped_sust_on");      ap.pedSustLong = P ("ped_sust_long");
+    ap.pedLevel = P (kParamPedLevel);      ap.glide = P (kParamGlide);           ap.expression = P (kParamExpression);
+    ap.master = P (kParamMaster);          ap.tune = P (kParamTune);             ap.midiLayout = P (kParamMidiLayout);
+    ap.clean = P (kParamClean);
+
+    for (auto& m : midiMap) m = -1;
+    for (auto& n : uiNotes) n = 0;
+    loadFactoryPresets();
+    // a new instance starts on Init; a saved project or preset replaces it in loadStateFromMemory
+    for (auto& [id, v] : initRegistration())
+        if (auto* p = param (id)) p->setValue (v);
+    current.values = captureRegistration();
+    refreshPresetList();
+}
+
+LowreyAudioProcessor::~LowreyAudioProcessor()
+{
+    cancelPendingUpdate();
+}
+
+void LowreyAudioProcessor::prepareToPlay (const yup::AudioSpec& spec)
+{
+    engine.prepare (spec.sampleRate);
+    mono.assign ((size_t) yup::jmax (64, spec.maxBlockSize), 0.0f);
+    Settings s; buildSettings (s); engine.setSettings (s);
+}
+
+void LowreyAudioProcessor::buildSettings (Settings& s) const
+{
+    for (int v = 0; v < kNumVoices; ++v) s.voice[v] = on (ap.voice[v]) ? 1.0f : 0.0f;
+    const int accomp = (int) std::lround (val (ap.voice[kVoiceAccomp])); // Off / Soft / Med.
+    s.voice[kVoiceAccomp] = accomp == 0 ? 0.0f : (accomp == 1 ? 0.6f : 1.0f);
+
+    s.sustOn = on (ap.sustOn);         s.sustLong = on (ap.sustLong);      s.attackSlow = on (ap.attackSlow);
+    s.vibOn = on (ap.vibOn);           s.vibHeavy = on (ap.vibHeavy);      s.vibFast = on (ap.vibFast);
+    s.glideVibrato = on (ap.glideVibrato); s.glideAuto = on (ap.glideAuto);
+    s.aocOn = on (ap.aocOn);           s.aocFull = on (ap.aocFull);
+    s.s2gOn = on (ap.s2gOn);           s.s2gFull = on (ap.s2gFull);
+    s.swellTrem = on (ap.swellTrem);   s.swellCancel = on (ap.swellCancel);
+    s.swellVolFull = on (ap.swellVolFull); s.greatVolFull = on (ap.greatVolFull);
+    s.organVolSolo = on (ap.organVolSolo); s.brillianceFull = on (ap.brillianceFull);
+    s.pedBourdon = on (ap.pedBourdon); s.pedStringBass = on (ap.pedStringBass);
+    s.pedSustOn = on (ap.pedSustOn);   s.pedSustLong = on (ap.pedSustLong);
+    s.pedLevel = (int) std::lround (val (ap.pedLevel));
+    s.tuneCents = val (ap.tune);
+    s.master = val (ap.master);
+    s.clean = on (ap.clean);
+}
+
+// ------------------------------------------------------------------------- MIDI learn
+
+yup::String LowreyAudioProcessor::midiKeyName (int key)
+{
+    const int ch = key / 256 + 1, n = key % 128;
+    const bool note = (key % 256) >= 128;
+    return (note ? "Note " + yup::MidiMessage::getMidiNoteName (n, true, true, 4) : "CC " + yup::String (n))
+           + " ch " + yup::String (ch);
+}
+
+void LowreyAudioProcessor::setMidiToggle (int key, bool toggle) noexcept
+{
+    const int v = midiMap[(size_t) key].load();
+    if (v >= 0) midiMap[(size_t) key] = (v & 0xffff) | (toggle ? kToggleFlag : 0);
+}
+
+std::vector<int> LowreyAudioProcessor::getMidiKeys (int paramIdx) const
+{
+    std::vector<int> keys;
+    for (int k = 0; k < kMidiKeys; ++k)
+    {
+        const int p = getMidiMapParam (k);
+        if (p >= 0 && (paramIdx < 0 || p == paramIdx)) keys.push_back (k);
+    }
+    return keys;
+}
+
+// A learned CC or note moves its parameter. Runs on the audio thread: setValue() is lock-free,
+// and YUP passes the change on to the host and the editor.
+bool LowreyAudioProcessor::applyLearned (int key, int value, bool isCc, bool noteOn)
+{
+    const int map = midiMap[(size_t) key].load();
+    if (map < 0) return false;
+    auto* p = paramAt (map & 0xffff);
+    if (p == nullptr) return true;
+
+    const bool toggle = (map & kToggleFlag) != 0;
+    const int prev = lastMidiValue[(size_t) key];
+    lastMidiValue[(size_t) key] = (yup::uint8) value;
+    const bool stepped = p->isStepped();
+    const int steps = stepped ? yup::jmax (2, p->getNumSteps() + 1) : 2;
+
+    float norm = p->getNormalizedValue();
+    if (toggle)
+    {
+        const bool press = isCc ? (value >= 64 && prev < 64) : noteOn;
+        if (! press) return true;
+        if (stepped)
+        {
+            const int cur = yup::roundToInt (norm * (float) (steps - 1));
+            norm = (float) ((cur + 1) % steps) / (float) (steps - 1);
+        }
+        else norm = norm > 0.5f ? 0.0f : 1.0f;
+    }
+    else if (isCc) norm = (steps == 2 && stepped) ? (value >= 64 ? 1.0f : 0.0f) : (float) value / 127.0f;
+    else           norm = noteOn ? 1.0f : 0.0f;
+
+    if (stepped) norm = (float) yup::roundToInt (norm * (float) (steps - 1)) / (float) (steps - 1);
+    p->setNormalizedValue (norm);
+    return true;
+}
+
+void LowreyAudioProcessor::queueUiNote (int division, int key, bool isOn) noexcept
+{
+    const int w = uiNoteWrite.load();
+    uiNotes[(size_t) (w % kUiNotes)] = 1 + ((division << 16) | ((isOn ? 1 : 0) << 15) | ((key & 0xff) << 1));
+    uiNoteWrite = w + 1;
+}
+
+void LowreyAudioProcessor::handleMidi (const yup::MidiMessage& m)
+{
+    const bool split = on (ap.midiLayout);
+    const int ch = m.getChannel();
+
+    // MIDI learn first: the next CC (not a channel mode message) or note on is taken by the
+    // parameter waiting for it. Learned controls never reach the organ.
+    {
+        const bool isCc = m.isController() && m.getControllerNumber() < 120;
+        const bool noteOn = m.isNoteOn(), noteOff = m.isNoteOff();
+        if (ch >= 1 && ch <= 16 && (isCc || noteOn || noteOff))
+        {
+            const int key = midiKey (ch, ! isCc, isCc ? m.getControllerNumber() : m.getNoteNumber());
+            const int value = isCc ? m.getControllerValue() : (noteOn ? 127 : 0);
+            int learn = learnParam.load();
+            if (learn >= 0 && (isCc || noteOn) && learnParam.compare_exchange_strong (learn, -1))
+            {
+                midiMap[(size_t) key] = learn | (isCc ? 0 : kToggleFlag); // a pad or a footswitch note toggles
+                lastMidiValue[(size_t) key] = (yup::uint8) value;
+                learnedKey = key;
+                return;
+            }
+            if (applyLearned (key, value, isCc, noteOn)) return;
+        }
+    }
+
+    if (m.isNoteOnOrOff())
+    {
+        const int note = m.getNoteNumber();
+        int division = -1, key = -1;
+        if (! split)
+        {
+            if (ch == 1) { division = Engine::kUpper; key = note - kBaseMidi; }
+            else if (ch == 2) { division = Engine::kLower; key = note - kBaseMidi; }
+            else if (ch == 3) { division = Engine::kPedal; key = note - 36; }
+        }
+        else
+        {
+            if (note < 36)      { division = Engine::kPedal; key = note - 24; }
+            else if (note < 60) { division = Engine::kLower; key = note - kBaseMidi; }
+            else                { division = Engine::kUpper; key = note - kBaseMidi; }
+        }
+        if (division < 0) return;
+        if (m.isNoteOn()) engine.noteOn (division, key); else engine.noteOff (division, key);
+    }
+    else if (m.isController())
+    {
+        if (m.getControllerNumber() == 11) ccExpression = (float) m.getControllerValue() / 127.0f;
+        else if (m.getControllerNumber() == 64) ccGlide = m.getControllerValue() >= 64;
+        else if (m.getControllerNumber() == 121) { ccExpression = 1.0f; ccGlide = false; } // reset all controllers
+        else if (m.getControllerNumber() == 123 || m.getControllerNumber() == 120) engine.allNotesOff();
+    }
+    else if (m.isProgramChange())
+    {
+        pendingProgram = m.getProgramChangeNumber(); // the list lives on the message thread
+        triggerAsyncUpdate();
+    }
+    else if (m.isAllNotesOff() || m.isAllSoundOff())
+        engine.allNotesOff();
+}
+
+void LowreyAudioProcessor::processBlock (yup::AudioProcessContext<float>& context)
+{
+    yup::ScopedNoDenormals noDenormals;
+    auto& buffer = context.audio;
+    const int numSamples = buffer.getNumSamples();
+    if (mono.empty()) { buffer.clear(); return; } // not prepared yet
+
+    Settings s; buildSettings (s); engine.setSettings (s);
+
+    const int layout = on (ap.midiLayout) ? 1 : 0;
+    if (layout != lastMidiLayout) { if (lastMidiLayout >= 0) engine.allNotesOff(); lastMidiLayout = layout; }
+
+    // notes played on the computer keyboard in the editor
+    for (const int w = uiNoteWrite.load(); uiNoteRead != w; ++uiNoteRead)
+    {
+        const int v = uiNotes[(size_t) (uiNoteRead % kUiNotes)].load() - 1;
+        if (v < 0) continue;
+        const int division = v >> 16, key = (v >> 1) & 0xff;
+        if (((v >> 15) & 1) != 0) engine.noteOn (division, key); else engine.noteOff (division, key);
+    }
+
+    auto applyControls = [&]
+    {
+        engine.setExpression (val (ap.expression) * ccExpression);
+        engine.setGlideSwitch (on (ap.glide) || ccGlide);
+    };
+    applyControls();
+
+    // Render up to sample 'end' in pieces that fit the mono buffer (nothing is allocated here).
+    int pos = 0;
+    auto renderTo = [&] (int end)
+    {
+        while (pos < end)
+        {
+            const int n = yup::jmin (end - pos, (int) mono.size());
+            engine.render (mono.data(), n);
+            for (int c = 0; c < buffer.getNumChannels(); ++c)
+                buffer.copyFrom (c, pos, mono.data(), n);
+            pos += n;
+        }
+    };
+
+    for (const auto meta : context.midi)
+    {
+        renderTo (yup::jlimit (0, numSamples, meta.samplePosition));
+        handleMidi (meta.getMessage());
+        applyControls();
+    }
+    renderTo (numSamples);
+}
+
+// ------------------------------------------------------------------------- presets
+
+const yup::StringArray& LowreyAudioProcessor::registrationParamIDs()
+{
+    static const yup::StringArray ids = []
+    {
+        yup::StringArray a;
+        for (auto& t : kSwellTabs)  a.add (t.id);
+        for (auto& t : kEffectTabs) a.add (t.id);
+        for (auto& t : kGreatTabs)  a.add (t.id);
+        for (auto& t : kRockerTabs) if (pedalLevelOfTab (t.id) < 0) a.add (t.id);
+        a.add (kParamPedLevel);
+        return a;
+    }();
+    return ids;
+}
+
+LowreyAudioProcessor::Registration LowreyAudioProcessor::captureRegistration() const
+{
+    Registration r;
+    for (auto& id : registrationParamIDs())
+        if (auto* p = param (id)) r[id] = p->getValue();
+    return r;
+}
+
+void LowreyAudioProcessor::applyRegistration (const Registration& values)
+{
+    for (auto& id : registrationParamIDs())
+        if (auto* p = param (id))
+        {
+            const auto it = values.find (id);
+            setPlain (id, it != values.end() ? it->second : p->getDefaultValue());
+        }
+}
+
+void LowreyAudioProcessor::setCurrent (const yup::String& name, int factoryIndex, const yup::File& file)
+{
+    current.name = name;
+    current.factory = factoryIndex;
+    current.file = file;
+    current.values = captureRegistration();
+    updateHostDisplay (ChangeDetails().withProgramChanged (true));
+}
+
+bool LowreyAudioProcessor::isPresetModified() const
+{
+    const auto now = captureRegistration();
+    for (auto& [id, v] : now)
+    {
+        const auto it = current.values.find (id);
+        if (it == current.values.end() || std::abs (it->second - v) > 1.0e-4f) return true;
+    }
+    return false;
+}
+
+yup::File LowreyAudioProcessor::getUserPresetFolder() const
+{
+    // the same folder as the JUCE version, so both see the same user presets
+    return yup::File::getSpecialLocation (yup::File::userDocumentsDirectory).getChildFile ("Lowrey Festival").getChildFile ("Presets");
+}
+
+void LowreyAudioProcessor::refreshPresetList()
+{
+    presetList.clear();
+    for (int i = 0; i < kNumFactoryPresets; ++i)
+        presetList.push_back ({ factory[(size_t) i].name, i, {}, factory[(size_t) i].folder });
+
+    const auto folder = getUserPresetFolder();
+    if (! folder.isDirectory()) return;
+    std::vector<PresetEntry> user;
+    for (const auto& e : yup::RangedDirectoryIterator (folder, true, "*.fxp", yup::File::findFiles))
+    {
+        const auto f = e.getFile();
+        const auto rel = f.getParentDirectory() == folder ? yup::String() : f.getParentDirectory().getRelativePathFrom (folder);
+        user.push_back ({ f.getFileNameWithoutExtension(), -1, f, rel.replaceCharacter ('\\', '/') });
+    }
+    std::sort (user.begin(), user.end(), [] (const PresetEntry& a, const PresetEntry& b)
+    {
+        if (a.folder.isEmpty() != b.folder.isEmpty()) return a.folder.isEmpty();
+        const int c = a.folder.compareIgnoreCase (b.folder);
+        return c != 0 ? c < 0 : a.name.compareNatural (b.name) < 0;
+    });
+    presetList.insert (presetList.end(), user.begin(), user.end());
+}
+
+int LowreyAudioProcessor::getPresetIndex() const
+{
+    for (int i = 0; i < (int) presetList.size(); ++i)
+    {
+        const auto& e = presetList[(size_t) i];
+        if (e.factory >= 0 ? e.factory == current.factory : (current.file != yup::File() && e.file == current.file)) return i;
+    }
+    return -1;
+}
+
+// Init (owner, 2026-12-03): every Swell flute but the 4', with Tone Color on together with the
+// Quint; Melodia 8' and Flute 4' on the Great; the volume tabs on Full / Solo and Brilliance Full.
+const LowreyAudioProcessor::Registration& LowreyAudioProcessor::initRegistration()
+{
+    static const Registration r {
+        { "sw_flute16", 1 }, { "sw_flute8", 1 }, { "sw_piccolo2", 1 }, { "sw_quint513", 1 }, { "sw_tonecolor", 1 },
+        { "gr_melodia8", 1 }, { "gr_flute4", 1 },
+        { "swell_vol_full", 1 }, { "great_vol_full", 1 }, { "organ_vol_solo", 1 }, { "brilliance_full", 1 },
+    };
+    return r;
+}
+
+void LowreyAudioProcessor::initPreset()
+{
+    applyRegistration (initRegistration());
+    setCurrent ("Init", -1, {});
+}
+
+bool LowreyAudioProcessor::loadPreset (int listIndex)
+{
+    if (! yup::isPositiveAndBelow (listIndex, (int) presetList.size())) return false;
+    const auto e = presetList[(size_t) listIndex];
+    if (e.factory >= 0)
+    {
+        applyRegistration (factory[(size_t) e.factory].values);
+        setCurrent (e.name, e.factory, {});
+        return true;
+    }
+    yup::String error;
+    return loadPresetFile (e.file, error);
+}
+
+void LowreyAudioProcessor::stepPreset (int delta)
+{
+    const int n = (int) presetList.size();
+    if (n == 0) return;
+    const int i = getPresetIndex();
+    loadPreset (i < 0 ? (delta > 0 ? 0 : n - 1) : ((i + delta) % n + n) % n);
+}
+
+// The chunk of our .fxp files is XML with one PARAM per tab, the same as the JUCE version writes:
+//   <LowreyPreset name="..."><PARAM id="sw_flute8" value="1"/> ... </LowreyPreset>
+// so presets saved by either version load in the other. A float program ('FxCk') is read too.
+bool LowreyAudioProcessor::registrationFromProgram (const fxp::Program& prog, Registration& out, yup::String& error) const
+{
+    if (prog.fxId != kFxId) { error = "this preset belongs to another plugin"; return false; }
+    const auto& ids = registrationParamIDs();
+    out.clear();
+    if (! prog.isChunk)
+    {
+        if (prog.params.size() != paramList.size()) { error = "the preset has " + yup::String ((int) prog.params.size()) + " parameters, not " + yup::String ((int) paramList.size()); return false; }
+        for (size_t i = 0; i < paramList.size(); ++i)
+            if (auto* p = paramList[i].get(); p != nullptr && ids.contains (p->getID()))
+                out[p->getID()] = p->convertToDenormalizedValue (yup::jlimit (0.0f, 1.0f, prog.params[i]));
+        return true;
+    }
+    auto xml = yup::parseXML (prog.chunk.toString());
+    if (xml == nullptr) { error = "the preset data is damaged (or a JUCE binary state)"; return false; }
+    for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
+    {
+        const auto id = e->getStringAttribute ("id");
+        if (ids.contains (id) && e->hasAttribute ("value")) out[id] = (float) e->getDoubleAttribute ("value");
+    }
+    if (out.empty()) { error = "the preset holds no tabs"; return false; }
+    return true;
+}
+
+bool LowreyAudioProcessor::loadPresetFile (const yup::File& file, yup::String& error)
+{
+    yup::MemoryBlock data;
+    if (! file.loadFileAsData (data)) { error = "cannot read " + file.getFileName(); return false; }
+    fxp::Program prog;
+    Registration r;
+    if (! fxp::read (data, prog, error) || ! registrationFromProgram (prog, r, error)) return false;
+    applyRegistration (r);
+    setCurrent (file.getFileNameWithoutExtension(), -1, file);
+    return true;
+}
+
+bool LowreyAudioProcessor::savePresetFile (const yup::File& target, yup::String& error)
+{
+    const auto file = target.withFileExtension ("fxp");
+    const auto name = file.getFileNameWithoutExtension();
+    if (name.isEmpty()) { error = "the preset needs a name"; return false; }
+
+    yup::XmlElement xml ("LowreyPreset");
+    xml.setAttribute ("name", name);
+    xml.setAttribute ("plugin", YupPlugin_Name);
+    xml.setAttribute ("format", 1);
+    for (auto& [id, v] : captureRegistration())
+    {
+        auto* e = xml.createNewChildElement ("PARAM");
+        e->setAttribute ("id", id);
+        e->setAttribute ("value", (double) v);
+    }
+    const auto text = xml.toString();
+    yup::MemoryBlock chunk (text.toRawUTF8(), text.getNumBytesAsUTF8());
+    const auto data = fxp::writeChunkProgram (kFxId, 1, (int) paramList.size(), name, chunk);
+
+    if (! file.getParentDirectory().createDirectory() || ! file.replaceWithData (data.getData(), data.getSize()))
+    { error = "cannot write " + file.getFullPathName(); return false; }
+    setCurrent (name, -1, file);
+    refreshPresetList();
+    return true;
+}
+
+bool LowreyAudioProcessor::deleteUserPreset (const yup::File& file)
+{
+    if (! file.existsAsFile() || ! (file.moveToTrash() || file.deleteFile())) return false;
+    if (current.file == file) { current.file = yup::File(); current.factory = -1; }
+    refreshPresetList();
+    return true;
+}
+
+void LowreyAudioProcessor::setCurrentPreset (int index) noexcept
+{
+    if (index < 0 || index >= kNumFactoryPresets || index == current.factory) return;
+    if (yup::MessageManager::existsAndIsCurrentThread()) loadPreset (index);
+    else { pendingProgram = index; triggerAsyncUpdate(); }
+}
+
+yup::String LowreyAudioProcessor::getPresetName (int index) const
+{
+    return yup::isPositiveAndBelow (index, kNumFactoryPresets) ? factory[(size_t) index].name : yup::String();
+}
+
+void LowreyAudioProcessor::handleAsyncUpdate()
+{
+    const int p = pendingProgram.exchange (-1);
+    if (p >= 0) loadPreset (p);
+}
+
+// ------------------------------------------------------------------------- state
+// XML, like the JUCE version's: every parameter, the current preset (to show it and its
+// "modified" mark again), the console size and the learned MIDI controls.
+
+yup::Result LowreyAudioProcessor::saveStateIntoMemory (yup::MemoryBlock& data)
+{
+    yup::XmlElement state ("LowreyState");
+    for (auto& p : paramList)
+    {
+        auto* e = state.createNewChildElement ("PARAM");
+        e->setAttribute ("id", p->getID());
+        e->setAttribute ("value", (double) p->getValue());
+    }
+    auto* pr = state.createNewChildElement ("CurrentPreset");
+    pr->setAttribute ("name", current.name);
+    pr->setAttribute ("factory", current.factory);
+    if (current.file != yup::File()) pr->setAttribute ("file", current.file.getFullPathName());
+    for (auto& [id, v] : current.values)
+    {
+        auto* e = pr->createNewChildElement ("PARAM");
+        e->setAttribute ("id", id);
+        e->setAttribute ("value", (double) v);
+    }
+    if (uiScale.load() > 0.0f) state.setAttribute ("uiScale", (double) uiScale.load());
+
+    auto* map = state.createNewChildElement ("MidiMap");
+    for (int key : getMidiKeys())
+        if (auto* prm = paramAt (getMidiMapParam (key)))
+        {
+            auto* t = map->createNewChildElement ("Map");
+            t->setAttribute ("key", key);
+            t->setAttribute ("param", prm->getID());
+            t->setAttribute ("toggle", isMidiToggle (key));
+        }
+    const auto text = state.toString();
+    data = yup::MemoryBlock (text.toRawUTF8(), text.getNumBytesAsUTF8());
+    return yup::Result::ok();
+}
+
+yup::Result LowreyAudioProcessor::loadStateFromMemory (const yup::MemoryBlock& data)
+{
+    auto state = yup::parseXML (data.toString());
+    if (state == nullptr || ! state->hasTagName ("LowreyState")) return yup::Result::fail ("not an SSO-25 state");
+
+    for (auto* e : state->getChildWithTagNameIterator ("PARAM"))
+        if (auto* p = param (e->getStringAttribute ("id")))
+            p->setValue ((float) e->getDoubleAttribute ("value", p->getDefaultValue()));
+
+    clearMidiMap(); // the learned controls belong to the project: a state without them has none
+    if (auto* map = state->getChildByName ("MidiMap"))
+        for (auto* t : map->getChildWithTagNameIterator ("Map"))
+        {
+            const int key = t->getIntAttribute ("key", -1), idx = paramIndex (t->getStringAttribute ("param"));
+            if (yup::isPositiveAndBelow (key, kMidiKeys) && idx >= 0)
+                midiMap[(size_t) key] = idx | (t->getBoolAttribute ("toggle") ? kToggleFlag : 0);
+        }
+    if (state->hasAttribute ("uiScale"))
+        uiScale = yup::jlimit (0.5f, 3.0f, (float) state->getDoubleAttribute ("uiScale"));
+
+    if (auto* pr = state->getChildByName ("CurrentPreset"))
+    {
+        current.name = pr->getStringAttribute ("name", "Init");
+        current.factory = yup::jlimit (-1, kNumFactoryPresets - 1, pr->getIntAttribute ("factory", -1));
+        current.file = pr->hasAttribute ("file") ? yup::File (pr->getStringAttribute ("file")) : yup::File();
+        current.values.clear();
+        for (auto* e : pr->getChildWithTagNameIterator ("PARAM"))
+            current.values[e->getStringAttribute ("id")] = (float) e->getDoubleAttribute ("value");
+    }
+    else setCurrent ("Init", -1, {});
+    return yup::Result::ok();
+}
+
+yup::AudioProcessorEditor* LowreyAudioProcessor::createEditor() { return new LowreyAudioProcessorEditor (*this); }
+
+extern "C" yup::AudioProcessor* createPluginProcessor() { return new LowreyAudioProcessor(); }

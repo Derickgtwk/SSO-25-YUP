@@ -1,0 +1,236 @@
+#pragma once
+// ToneGenerator: the "raw tone" source of the organ.
+//
+// Hardware being modelled (Lowrey SSO-25 / FLO / CHO service manual, "Tone generator and
+// key switch circuits"): twelve master oscillators (V1, a Hartley oscillator per pitch
+// family, tuned by a ferrite coil) each drive a chain of Eccles-Jordan flip-flop dividers.
+// Families C..E have six tubes (V1..V6), families F..B have five (V1..V5), so the
+// generator holds 65 tones:
+//      C2 .. E7   (V1 of C..E = C7..E7, V1 of F..B = F6..B6)
+// Every divider output is exactly one octave below the stage that drives it, so all the
+// octaves of a family are phase-locked to its master ("locked tuning").
+//
+// Here: twelve master phase accumulators, each followed by a binary counter. A divider
+// output is a bit of that counter, so a tone n octaves below its master has the phase
+//      ((counter mod 2^n) + masterPhase) / 2^n
+// which is exactly what a chain of n flip-flops produces. Vibrato and glide modulate the
+// masters only (as the real organ does, through the 6KM8 diode in the oscillator tank),
+// and every divided tone follows automatically.
+//
+// Waveforms (owner, 2026-12-01; V1 shape from the generator schematics, Drawing 2A):
+//  - V1 masters: a smoothed pulse with more even harmonics than the dividers. The 6KM8 is a
+//    diode plus a three-anode tetrode, wired as an electron-coupled Hartley oscillator: the
+//    screen grid is the oscillator anode (22K load, it gives the drive signal to the first
+//    divider) and the three plates are the tone outputs. Grid-leak bias runs the tube in
+//    class C, so the plates draw current only around the top of each cycle: the tone is a
+//    cosine cap (the part of a cosine above a threshold) lasting kV1ConductionDeg of the
+//    360 degree cycle. Its second harmonic is what the doubler coils (DBLR, 3400 and 4800
+//    cycles) extract to play the octave above the top of the generator (see LowreyEngine.h).
+//  - Dividers: an imperfect Eccles-Jordan flip-flop (owner, 2026-12-02, from the "Multivibrator
+//    Square" the owner drew in Serum). The fall is fast; the plate then stays low for part of
+//    the cycle and rises slowly, along a quarter sine, to a flat top. The rise starts early and
+//    is slow, so its half-height crossing still lands near the middle of the cycle: the wave is
+//    almost symmetric, but the rounded rise gives it even harmonics, with the third harmonic
+//    well in front of the second and fourth. Each stage falls on the fall of the stage that
+//    drives it, so the octaves lock on their sharp edges.
+//    The asymmetry is inherited (owner, 2026-12-02). The first divider, driven by the V1 pulse,
+//    has the owner's shape (low until kRiseStart, rise over kRiseWidth: h2 22 dB below the
+//    fundamental, h3 12 dB, h4 20 dB). Half of that asymmetry is the flip-flop's own and every
+//    stage has it; the other half comes from the pulse that drives it and halves at each stage
+//    down, as a fixed delay becomes a smaller part of a longer cycle. So the lower octaves are
+//    more symmetric, down to h2 about 30 dB below the fundamental at C2 (the earlier, almost
+//    square divider had 44 dB there).
+//
+// All 65 tones run all the time; keys and tabs only switch and filter them. Every voice is made
+// from these raw tones and the filters: there is no other waveform (owner, 2026-12-02).
+
+#include <cmath>
+#include <cstdint>
+
+namespace lowrey
+{
+inline constexpr int kNumTones = 65;  // C2..E7
+inline constexpr int kBaseMidi = 36;  // MIDI note of tone 0 (C2)
+inline constexpr int kFirstMasterTone = 53; // F6: tones 53..64 are the twelve V1 masters
+
+inline float polyBlep (double t, double dt) noexcept
+{
+    if (t < dt)       { t /= dt;           return (float) (t + t - t * t - 1.0); }
+    if (t > 1.0 - dt) { t = (t - 1.0) / dt; return (float) (t * t + t + t + 1.0); }
+    return 0.0f;
+}
+
+// Band-limiting residual for a corner (a jump in slope of one unit per sample) at phase 0.
+inline double polyBlamp (double t, double dt) noexcept
+{
+    if (t < dt)       { t = 1.0 - t / dt;         return t * t * t / 6.0; }
+    if (t > 1.0 - dt) { t = 1.0 + (t - 1.0) / dt; return t * t * t / 6.0; }
+    return 0.0;
+}
+
+class ToneGenerator
+{
+public:
+    // V1 plate current flows for this part of the cycle. At 155 degrees the second harmonic is
+    // 5.3 dB below the fundamental (the DBLR coils pick it out), the third 19 dB, and from the
+    // fourth up the harmonics are 22 dB down or more.
+    static constexpr double kV1ConductionDeg = 155.0;
+
+    // Divider wave of the first stage, in parts of its cycle counted from the fall (owner's reference shape)
+    static constexpr double kRiseStart = 0.40; // low until here
+    static constexpr double kRiseWidth = 0.23; // then a quarter-sine rise to the top, which lasts to the next fall
+    // Part of that asymmetry (early start of the rise, and its length) that every flip-flop has of its
+    // own. The rest is inherited from the stage above and halves at each stage down.
+    static constexpr double kOwnAsymmetry = 0.5;
+
+    ToneGenerator()
+    {
+        for (int fam = 0; fam < 12; ++fam)
+            masterMidi[fam] = (fam <= 4) ? 96 + fam : 84 + fam; // C7..E7, F6..B6
+        for (int i = 0; i < kNumTones; ++i)
+        {
+            const int midi = kBaseMidi + i;
+            family[i] = midi % 12;
+            octavesBelowMaster[i] = (masterMidi[family[i]] - midi) / 12;
+        }
+        for (int n = 0; n <= kMaxStage; ++n)
+            shapes[n] = dividerShape (n < 1 ? 1 : n);
+        setTuneCents (0.0);
+        reset();
+    }
+
+    void prepare (double sampleRate)
+    {
+        sr = sampleRate;
+        reset();
+    }
+
+    void reset()
+    {
+        for (int fam = 0; fam < 12; ++fam)
+        {
+            // Free-running masters: arbitrary start phase, like a generator running since power-on.
+            phase[fam] = std::fmod (0.137 * (fam + 1) * 7.31, 1.0);
+            counter[fam] = (uint32_t) fam * 2654435761u;
+            incNow[fam] = 0.0;
+        }
+        for (auto& s : sq) s = 0.0f;
+        for (auto& s : v1z) s = 0.0f;
+    }
+
+    // The master frequencies change only with the tuning, so they are worked out here and not per sample.
+    void setTuneCents (double cents)
+    {
+        const double tuneMul = std::pow (2.0, cents / 1200.0);
+        for (int fam = 0; fam < 12; ++fam)
+            hz[fam] = 440.0 * std::pow (2.0, (masterMidi[fam] - 69) / 12.0) * tuneMul;
+    }
+
+    double masterHz (int fam) const { return hz[fam]; }
+
+    // Advance one sample. pitchMul carries vibrato and glide (applied to all masters).
+    void tick (double pitchMul) noexcept
+    {
+        for (int fam = 0; fam < 12; ++fam)
+        {
+            const double inc = masterHz (fam) / sr * pitchMul;
+            incNow[fam] = inc;
+            phase[fam] += inc;
+            if (phase[fam] >= 1.0) { phase[fam] -= 1.0; ++counter[fam]; }
+        }
+
+        // V1: class-C plate current pulse
+        for (int fam = 0; fam < 12; ++fam)
+            v1z[fam] = pulseAt (fam);
+
+        for (int i = 0; i < kNumTones; ++i)
+        {
+            const int n = octavesBelowMaster[i];
+            sq[i] = n <= 0 ? v1z[family[i]] * kV1Gain : toneAt (family[i], n);
+        }
+    }
+
+    // Any stage of a family (used by the pedal dividers, which count further down).
+    float squareForMidi (int midi) const noexcept
+    {
+        const int fam = ((midi % 12) + 12) % 12;
+        const int n = (masterMidi[fam] - midi) / 12;
+        return n <= 0 ? v1z[fam] * kV1Gain : toneAt (fam, n);
+    }
+
+    float sq[kNumTones] {}; // raw tone: the divider wave (fast fall, slow rise), the cosine-cap pulse from the V1 masters
+
+private:
+    // Level of the V1 tones: the same RMS as a divider wave (about 0.93). The schematic gives the
+    // V1 its smoother shape, not a lower level (owner, 2026-12-04); before, the V1 tones sat about
+    // 4 dB under the dividers, a level kept from an earlier V1 shape with no source behind it.
+    static constexpr float kV1Gain = 2.45f;
+
+    // V1 pulse: cosine cap of peak 1 from phase 0 to phase d (d = conduction / 360), zero mean.
+    // The pulse has no jumps, only two corners (its slope steps up by capSlope at both ends), which
+    // PolyBLAMP band-limits.
+    static constexpr double kPi = 3.141592653589793;
+    static constexpr double kD = kV1ConductionDeg / 360.0;
+    float pulseAt (int fam) const noexcept
+    {
+        const double ph = phase[fam], dt = incNow[fam];
+        double v = ph < kD ? (std::cos (2.0 * kPi * (ph - 0.5 * kD)) - capCos) * capScale : 0.0;
+        double ph2 = ph - kD; if (ph2 < 0.0) ph2 += 1.0;
+        v += capSlope * dt * (polyBlamp (ph, dt) + polyBlamp (ph2, dt));
+        return (float) (v - capMean);
+    }
+
+    // Shape of divider stage n (1 = first divider). The asymmetry, counted as the scale a of the
+    // first stage's early start (0.5 - kRiseStart) and rise length, is kOwnAsymmetry plus an
+    // inherited part that halves per stage: a = 1, 0.75, 0.625, 0.5625, 0.53... The rise start
+    // and length shrink together, so the half-height crossing stays near the middle of the cycle.
+    struct DividerShape { double riseStart, riseWidth, riseSlope, mean; };
+    static constexpr int kMaxStage = 8; // the pedal dividers count one stage further than the generator (C1 = stage 6)
+    static constexpr DividerShape dividerShape (int n) noexcept
+    {
+        double inherited = 1.0 - kOwnAsymmetry;
+        for (int i = 1; i < n; ++i) inherited *= 0.5;
+        const double a = kOwnAsymmetry + inherited;
+        const double s = 0.5 - (0.5 - kRiseStart) * a, w = kRiseWidth * a;
+        // slope step at the start of the rise, per unit of phase: 2 x (pi/2) / width; mean of the wave
+        return { s, w, kPi / w, -s + (1.0 - s - w) + w * (4.0 / kPi - 1.0) };
+    }
+
+    // Divider stage n >= 1, band-limited, zero mean. Phase 0 is the fall: the stage counts the
+    // master's cycles, so it falls when its own count and the count of every stage above it
+    // wrap together. The fall is a jump (PolyBLEP); the start of the rise is a corner, where the
+    // slope steps up by riseSlope (PolyBLAMP); the top of the quarter sine is smooth.
+    float toneAt (int fam, int n) const noexcept
+    {
+        const DividerShape& sh = shapes[n < kMaxStage ? n : kMaxStage];
+        const uint32_t mask = (1u << n) - 1u;
+        const double div = (double) (1u << n);
+        const double ph = ((double) (counter[fam] & mask) + phase[fam]) / div;
+        const double dt = incNow[fam] / div;
+        double v = ph < sh.riseStart                ? -1.0
+                 : ph < sh.riseStart + sh.riseWidth ? 2.0 * std::sin (0.5 * kPi * (ph - sh.riseStart) / sh.riseWidth) - 1.0
+                                                    : 1.0;
+        v -= polyBlep (ph, dt);
+        double pr = ph - sh.riseStart; if (pr < 0.0) pr += 1.0;
+        v += sh.riseSlope * dt * polyBlamp (pr, dt);
+        return (float) (v - sh.mean);
+    }
+
+    // cosine cap constants: threshold, 1/(1 - threshold) for a peak of 1, corner slope step, mean
+    static inline const double capCos   = std::cos (kPi * kD);
+    static inline const double capScale = 1.0 / (1.0 - capCos);
+    static inline const double capSlope = 2.0 * kPi * std::sin (kPi * kD) * capScale; // per unit of phase
+    static inline const double capMean  = (std::sin (kPi * kD) / kPi - kD * capCos) * capScale;
+
+    double sr = 48000.0;
+    DividerShape shapes[kMaxStage + 1] {};
+    float v1z[12] {};
+    double hz[12] {};
+    int masterMidi[12] {};
+    double phase[12] {};
+    double incNow[12] {};
+    uint32_t counter[12] {};
+    int family[kNumTones] {};
+    int octavesBelowMaster[kNumTones] {};
+};
+} // namespace lowrey

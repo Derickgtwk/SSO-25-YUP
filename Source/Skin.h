@@ -1,0 +1,82 @@
+#pragma once
+#include <yup_gui/yup_gui.h>
+#include <atomic>
+#include <thread>
+
+// Everything the console needs to look like the real organ: the embedded fonts, the wood and
+// metal textures, the black panels with their screws, engraved and printed lettering.
+// Same look as the JUCE version (Skin.cpp there); the drawing is redone with YUP's GPU renderer,
+// which gives real soft shadows (feathered fills) instead of stacked translucent shapes.
+namespace skin
+{
+yup::Font sans (float height, bool bold = true);
+yup::Font mono (float height);
+
+namespace colours
+{
+inline const yup::Color panelTop (0xff181716), panelBottom (0xff0b0a0a);
+inline const yup::Color slot (0xff040404);
+inline const yup::Color silk (0xffaa9b7e), silkLine (0xff36312a);
+inline const yup::Color ivory (0xffeee6d2), ivoryAged (0xffe3d1a6), bordo (0xff7a1a26), black (0xff1d1c1b), slate (0xff3b4550);
+inline const yup::Color inkSwell (0xff6a3a34), inkGreat (0xff15120f), inkEffect (0xff7a3a30), inkLight (0xfff1ebdf);
+inline const yup::Color engrave (0xff3b220f);
+inline const yup::Color lcdBg (0xff120a03), lcd (0xffffb347), lcdDim (0xff7a5224);
+} // namespace colours
+
+// JUCE-style colour helpers (YUP's brighter/darker add, JUCE's scale)
+yup::Color brighter (yup::Color c, float amount);
+yup::Color darker (yup::Color c, float amount);
+yup::Color mix (yup::Color a, yup::Color b, float t);
+
+// A rectangle from its edges (YUP's withTop/withBottom move a rectangle, JUCE's trim it).
+inline yup::Rectangle<float> edges (float left, float top, float right, float bottom)
+{
+    return { left, top, yup::jmax (0.0f, right - left), yup::jmax (0.0f, bottom - top) };
+}
+
+inline yup::Rectangle<float> moved (yup::Rectangle<float> r, float dx, float dy)
+{
+    return { r.getX() + dx, r.getY() + dy, r.getWidth(), r.getHeight() };
+}
+
+inline yup::ColorGradient vgrad (yup::Color top, float y0, yup::Color bottom, float y1)
+{
+    return yup::ColorGradient (top, 0.0f, y0, bottom, 0.0f, y1);
+}
+
+// One line of text in r. spacing: extra space after each glyph, as a fraction of the height
+// (JUCE's extra kerning factor). Text wider than r is squeezed horizontally down to minScale.
+void text (yup::Graphics& g, const yup::String& s, const yup::Font& f, yup::Rectangle<float> r,
+           yup::Justification j, float spacing = 0.0f, float minScale = 0.7f);
+float textWidth (const yup::String& s, const yup::Font& f, float spacing = 0.0f);
+
+// Wood and metal for a console of w x h units, rendered on a background thread at kPxPerUnit
+// pixels per unit. ready() turns true once both are there.
+class Textures
+{
+public:
+    static constexpr float kPxPerUnit = 2.0f;
+    static Textures& get();
+    void request (int w, int h);       // starts the render (once per size)
+    bool ready() const noexcept { return isReady.load(); }
+    const yup::Image& wood() const     { return woodImage; }
+    const yup::Image& metal() const    { return metalImage; }
+    ~Textures();
+
+private:
+    std::thread worker;
+    std::atomic<bool> isReady { false }, stop { false };
+    yup::Image woodImage, metalImage;
+    int reqW = 0, reqH = 0;
+};
+
+void drawWoodFallback (yup::Graphics&, yup::Rectangle<float>);
+void drawLacquer (yup::Graphics&, yup::Rectangle<float>);
+void drawPanel (yup::Graphics&, yup::Rectangle<float>, const yup::Image* metal, yup::Rectangle<float> console);
+void drawScrew (yup::Graphics&, yup::Point<float> centre, float radius, float angleRad);
+void drawSlot (yup::Graphics&, yup::Rectangle<float>);
+void drawEngraved (yup::Graphics&, const yup::String&, yup::Rectangle<float>, const yup::Font&, yup::Justification, float spacing);
+void drawSilk (yup::Graphics&, const yup::String&, yup::Rectangle<float>);
+// a soft shadow under a shape: the GPU renderer feathers its edge
+void softShadow (yup::Graphics&, const yup::Path& shape, float dx, float dy, float feather, float alpha);
+} // namespace skin

@@ -1,0 +1,250 @@
+#pragma once
+#include <yup_gui/yup_gui.h>
+#include <yup_gui_dialogs/yup_gui_dialogs.h>
+#include <yup_audio_processors/yup_audio_processors.h>
+#include <functional>
+#include <map>
+#include "PluginProcessor.h"
+#include "Skin.h"
+
+// A stop tab or rocker tab, drawn like the plastic tablets of the real console.
+// It acts on mouse down, and a drag across neighbouring tabs sets them the same way.
+// New in the YUP version: a tab moves from one position to the other over a few frames
+// (it tips instead of jumping), and its shadows are real soft shadows.
+class TabButton : public yup::Component
+{
+public:
+    TabButton (const lowrey::TabDef& d, bool isRocker, bool isEffect, bool isGreat);
+
+    std::function<int()> getState;         // 0 = up / off, 1 = down / on, 2 = second "on" state (Accomp Med.)
+    std::function<void()> onPress;
+    std::function<void (bool)> setOn;      // plain two-state tabs only: lets a sweep set them
+    std::function<void (const yup::MouseEvent&)> onDrag;
+    std::function<void()> onRelease;
+    std::function<void()> onMenu;          // right-click: MIDI learn and the DAW's menu
+    std::function<void (bool)> onHover;    // the help bubble
+
+    void paint (yup::Graphics&) override;
+    void mouseDown (const yup::MouseEvent& e) override;
+    void mouseDrag (const yup::MouseEvent& e) override { if (! menuClick && onDrag) onDrag (e); }
+    void mouseUp (const yup::MouseEvent&) override { if (! menuClick && onRelease) onRelease(); menuClick = false; }
+    void mouseEnter (const yup::MouseEvent&) override { hover = true; repaint(); if (onHover) onHover (true); }
+    void mouseExit (const yup::MouseEvent&) override { hover = false; repaint(); if (onHover) onHover (false); }
+
+    // Moves the drawn position towards the state; true while it is still moving.
+    bool animate (float dt);
+    void jumpToState();
+
+    bool isRocker() const noexcept { return rocker; }
+    yup::String paramID;                   // the parameter this tab drives
+    yup::String hint;                      // help text
+
+private:
+    // A tablet's look for one resting position; positions in between are interpolated.
+    struct Pose
+    {
+        float insetTop = 0, insetBottom = 0, dropTop = 0, liftBottom = 0;
+        float shadeTop = 0, shadeTopTo = 0.5f;          // shade from the top down to a fraction
+        float shadeBottom = 0, shadeBottomFrom = 0.5f;  // shade from a fraction down to the bottom
+        float bandCentre = 0.22f, bandH = 0.30f, bandAlpha = 0.11f, bandAdd = 0.0f;
+        float glint = 1.0f, topEdge = 1.0f, shadowLift = 1.0f; // shadowLift 1: stands out, 0: swung in
+        float label = 0;                                       // which printed word is lit: 0 none, 1 upper, 2 lower
+    };
+    Pose poseFor (int mode) const;
+    static Pose lerp (const Pose& a, const Pose& b, float t);
+    int modeForState (int state) const;
+    void paintTablet (yup::Graphics&, const Pose&, bool level);
+    void paintRocker (yup::Graphics&, float pos);   // pos 0: upper end in, 1: lower end in
+    void paintLabel (yup::Graphics&, yup::Rectangle<float> face, int state);
+
+    const lowrey::TabDef& def;
+    bool rocker, effect, great, menuClick = false, hover = false;
+    float age = 0.0f;
+    int shownMode = -99, fromMode = -99;
+    float progress = 1.0f;                // 0..1 from fromMode to shownMode
+};
+
+// A piston: the preset buttons, the glide switch, size and clean. It fires on mouse down.
+class Piston : public yup::Component
+{
+public:
+    enum Style { Ivory, Bordo, Black };
+    Piston (yup::String t, Style s) : text (std::move (t)), style (s) {}
+
+    std::function<void()> onPress, onRelease;
+    std::function<void()> onMenu;
+    std::function<void (bool)> onHover;
+    yup::String hint;
+
+    void setLatched (bool l) { if (l != latched) { latched = l; repaint(); } }
+    void paint (yup::Graphics&) override;
+    void mouseDown (const yup::MouseEvent& e) override;
+    void mouseUp (const yup::MouseEvent&) override;
+    void mouseEnter (const yup::MouseEvent&) override { hover = true; repaint(); if (onHover) onHover (true); }
+    void mouseExit (const yup::MouseEvent&) override { hover = false; repaint(); if (onHover) onHover (false); }
+
+private:
+    yup::String text;
+    Style style;
+    bool menuClick = false, latched = false, down = false, hover = false;
+};
+
+// A fader cut into the wood: dark groove, brass fill, ivory cap. Double-click: default.
+class Fader : public yup::Component
+{
+public:
+    std::function<float()> getValue;              // 0..1
+    std::function<void (float)> setValue;
+    std::function<void (bool)> onGesture;         // begin / end of a drag
+    std::function<void()> onMenu, onReset;
+    std::function<void (bool)> onHover;
+    yup::String hint;
+
+    void paint (yup::Graphics&) override;
+    void mouseDown (const yup::MouseEvent& e) override;
+    void mouseDrag (const yup::MouseEvent& e) override;
+    void mouseUp (const yup::MouseEvent&) override;
+    void mouseDoubleClick (const yup::MouseEvent&) override { if (onReset) onReset(); }
+    void mouseEnter (const yup::MouseEvent&) override { if (onHover) onHover (true); }
+    void mouseExit (const yup::MouseEvent&) override { if (onHover) onHover (false); }
+    bool mouseWheel (const yup::MouseEvent&, const yup::MouseWheelData& wheel) override;
+
+private:
+    float valueAt (float x) const;
+    bool dragging = false;
+};
+
+class LowreyAudioProcessorEditor : public yup::AudioProcessorEditor, private yup::Timer
+{
+public:
+    explicit LowreyAudioProcessorEditor (LowreyAudioProcessor&);
+    ~LowreyAudioProcessorEditor() override;
+
+    bool isResizable() const override { return true; }
+    yup::Size<int> getPreferredSize() const override;
+    yup::Size<int> getInitialSize() const override;
+    bool shouldPreserveAspectRatio() const override { return true; }
+    yup::AudioParameter::Ptr getParameterAt (yup::Point<float> position) const override;
+
+    void resized() override;
+    void paint (yup::Graphics&) override;
+    bool keyDown (const yup::KeyPress& key, const yup::Point<float>& position) override;
+    bool keyUp (const yup::KeyPress& key, const yup::Point<float>& position) override;
+
+    void setScale (float scale);
+    float getScale() const noexcept { return baseW > 0 ? getWidth() / (float) baseW : 1.0f; }
+
+    static constexpr float kMinScale = 0.6f, kMaxScale = 2.5f;
+
+private:
+    struct Group   { yup::String label; std::vector<TabButton*> tabs; yup::Rectangle<float> rail; };
+    struct Section { yup::String silk; std::vector<Group> groups; yup::Rectangle<float> area; };
+
+    // Everything that does not change (wood, panels, lettering, rails, the preset box): drawn
+    // once and kept in a GPU texture by YUP (setCachedToTexture).
+    struct Background : public yup::Component
+    {
+        explicit Background (LowreyAudioProcessorEditor& e) : owner (e) { setOpaque (true); setCachedToTexture (true); }
+        void paint (yup::Graphics& g) override { owner.paintBackground (g); }
+        void mouseDown (const yup::MouseEvent& e) override;
+        LowreyAudioProcessorEditor& owner;
+    };
+
+    struct Display : public yup::Component
+    {
+        explicit Display (LowreyAudioProcessorEditor& e) : owner (e) {}
+        void paint (yup::Graphics& g) override { owner.paintDisplay (g); }
+        void mouseDown (const yup::MouseEvent& e) override;
+        LowreyAudioProcessorEditor& owner;
+    };
+
+    struct Bubble : public yup::Component
+    {
+        yup::String textToShow;
+        void paint (yup::Graphics& g) override;
+    };
+
+    // The whole console at its base size; the editor scales it.
+    struct Surface : public yup::Component
+    {
+        Surface() { setWantsKeyboardFocus (false); }
+    };
+
+    // Popup menus whose items run functions (only while the editor exists).
+    struct Menu
+    {
+        yup::PopupMenu::Ptr menu;
+        std::map<int, std::function<void()>>* actions = nullptr;
+        int* nextId = nullptr;
+        void item (const yup::String& text, bool enabled, bool ticked, std::function<void()> fn);
+        void header (const yup::String& text);
+        void separator() { menu->addSeparator(); }
+        Menu sub();
+        void addSub (const yup::String& text, Menu& m, bool enabled = true) { menu->addSubMenu (text, m.menu, enabled); }
+    };
+    Menu newMenu (yup::Component* target = nullptr, yup::Point<float> at = {});
+    void showMenu (Menu& m);
+    std::map<int, std::function<void()>> menuActions;
+    int nextMenuId = 1;
+
+    void timerCallback() override;
+    void paintBackground (yup::Graphics&);
+    void paintDisplay (yup::Graphics&);
+    void buildTabs();
+    void layout();
+    float groupWidth (const Group& g) const;
+    yup::String lcdLine (int which) const;
+    yup::StringArray lcdText() const;
+    void showPresetMenu (bool fromButton);
+    void saveCurrentPreset();
+    void savePresetAs();
+    void loadPresetFromFile();
+    void deleteCurrentPreset();
+    void presetDone (bool ok, const yup::String& what, const yup::String& error);
+    void showSizeMenu();
+    void showParamMenu (const yup::String& paramID, yup::Component& from);
+    void showGlobalMenu (yup::Point<float> at);
+    void showLcdMessage (const yup::String& text, int forMs = 0);
+    void stepPreset (int delta);
+    void hoverChanged (yup::Component* c, const yup::String& text, bool entered);
+    float defaultScale() const;
+
+    LowreyAudioProcessor& proc;
+    int baseW = 0, baseH = 0;
+    Surface surface;
+    Background background { *this };
+    Display display { *this };
+    Bubble bubble;
+    bool texturesShown = false;
+
+    std::vector<std::unique_ptr<TabButton>> tabs;
+    Section swell, effects, great, vibGlide, controls;
+    yup::Rectangle<float> panelUpper, panelLower, presetArea, lcdArea, brandArea, presetBox, expressionLabel, masterLabel;
+
+    Piston prevButton   { yup::String::fromUTF8 ("\xe2\x97\x80"), Piston::Ivory };
+    Piston nextButton   { yup::String::fromUTF8 ("\xe2\x96\xb6"), Piston::Ivory };
+    Piston browseButton { yup::String::fromUTF8 ("BROWSE \xe2\x96\xbc"), Piston::Black };
+    Piston saveButton   { "SAVE", Piston::Bordo };
+    Piston loadButton   { "LOAD", Piston::Black };
+    Piston glideButton  { "GLIDE", Piston::Black };
+    Piston sizeButton   { "SIZE", Piston::Black };
+    Piston cleanButton  { "CLEAN", Piston::Black };
+    Fader masterFader, expressionFader;
+
+    yup::FileChooser::Ptr chooser;
+    yup::String lcdMessage;
+    yup::uint32 lcdMessageUntil = 0;
+    bool showingLearn = false;
+    yup::StringArray lastLcd;
+
+    yup::Component* hovered = nullptr;
+    yup::String hoveredText;
+    yup::uint32 hoverSince = 0;
+
+    int sweep = -1;
+    bool sweepRockers = false;
+    double lastFrame = 0.0;
+    std::map<int, int> heldNotes; // computer keyboard (standalone): key code -> note
+
+    YUP_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LowreyAudioProcessorEditor)
+};
