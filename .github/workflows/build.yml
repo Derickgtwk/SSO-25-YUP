@@ -1,0 +1,95 @@
+name: Build plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+            zipname: windows-x64
+          # Intel runner (the arm64 pool has left jobs unassigned); the build is universal either way
+          - os: macos-15-intel
+            name: macos
+            zipname: macos
+          - os: ubuntu-22.04
+            name: linux
+            zipname: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux packages
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libjack-jackd2-dev libcurl4-openssl-dev \
+            libfreetype6-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxi-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev libxfixes-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libglu1-mesa-dev libegl1-mesa-dev mesa-common-dev
+
+      - name: macOS tools
+        if: matrix.name == 'macos'
+        run: brew install ninja
+
+      # CMake clones the YUP commit the port was made with (see CMakeLists.txt)
+      - name: Configure
+        shell: bash
+        run: |
+          if [[ "${{ matrix.name }}" == windows ]]; then gen=(); else gen=(-G Ninja); fi
+          cmake -B build "${gen[@]}" -DCMAKE_BUILD_TYPE=Release \
+            ${{ matrix.name == 'macos' && '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"' || '' }}
+
+      - name: Build
+        shell: bash
+        run: |
+          targets=(sso25_vst3_plugin sso25_clap_plugin sso25_standalone_plugin EngineTest)
+          [[ "${{ matrix.name }}" == linux ]] && targets+=(sso25_lv2_plugin)
+          [[ "${{ matrix.name }}" == macos ]] && targets+=(sso25_au_plugin)
+          cmake --build build --config Release --parallel --target "${targets[@]}"
+
+      - name: Engine test
+        shell: bash
+        run: |
+          exe=$(find build -path '*/_deps' -prune -o \( -name EngineTest -o -name EngineTest.exe \) -type f -print | head -1)
+          mkdir -p enginetest && "$exe" enginetest
+
+      - name: Package
+        shell: bash
+        run: |
+          ver="dev-${GITHUB_SHA::7}"
+          dst=pkg/SSO-25-YUP
+          mkdir -p "$dst"
+          pick() { find build -path build/_deps -prune -o -name "$1" -print | grep -v '/_deps/' | head -1; }
+          for b in SSO-25.vst3 SSO-25.clap SSO-25.lv2 SSO-25.component; do
+            p=$(pick "$b"); [[ -n "$p" ]] && cp -R "$p" "$dst/"
+          done
+          case "${{ matrix.name }}" in
+            windows) cp "$(pick SSO-25.exe)" "$dst/" ;;
+            macos)   cp -R "$(pick SSO-25.app)" "$dst/" ;;
+            linux)   cp build/SSO-25 "$dst/" ;;
+          esac
+          ls -la "$dst"
+          zip="SSO-25-YUP-$ver-${{ matrix.zipname }}.zip"
+          cd pkg
+          case "${{ matrix.name }}" in
+            macos)
+              # ad-hoc signature (Apple silicon will not load unsigned code)
+              codesign --force --deep -s - SSO-25-YUP/*
+              ditto -c -k --keepParent SSO-25-YUP "$zip" ;;
+            windows) 7z a -tzip "$zip" SSO-25-YUP > /dev/null ;;
+            linux) zip -r -y -q "$zip" SSO-25-YUP ;;
+          esac
+          ls -l "$zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSO-25-YUP-${{ matrix.name }}
+          path: pkg/*.zip
