@@ -1579,8 +1579,8 @@ void LowreyAudioProcessorEditor::paintBackground (yup::Graphics& g)
     const auto brand = brandArea;
     skin::drawEngraved (g, "SSO-25", { brand.getX() + 6.0f, brand.getY(), 150.0f, brand.getHeight() }, skin::sans (20.0f), yup::Justification::centerLeft, 0.42f);
     skin::drawEngraved (g, "derickgtwk", { brand.getX() + 139.0f, brand.getY() + 2.0f, 130.0f, brand.getHeight() }, skin::sans (10.0f, false), yup::Justification::centerLeft, 0.35f);
-    skin::drawEngraved (g, "EXPRESSION", expressionLabel, skin::sans (9.5f), yup::Justification::centerRight, 0.15f);
-    skin::drawEngraved (g, "MASTER", masterLabel, skin::sans (9.5f), yup::Justification::centerRight, 0.15f);
+    skin::drawEngraved (g, "EXPRESSION", expressionLabel.withTrimmedRight (8.0f), skin::sans (9.5f), yup::Justification::centerRight, 0.15f);
+    skin::drawEngraved (g, "MASTER", masterLabel.withTrimmedRight (8.0f), skin::sans (9.5f), yup::Justification::centerRight, 0.15f);
 
     const auto* metal = tex.ready() ? &tex.metal() : nullptr;
     skin::drawPanel (g, panelUpper, metal, all);
