@@ -57,12 +57,12 @@ yup_add_embedded_binary_resources (sso25_assets
 yup_audio_plugin (
     TARGET_NAME ${target_name}
     TARGET_VERSION ${target_version}
-    TARGET_APP_ID "derickgtwk.SSO-25"
+    TARGET_APP_ID "derickgtwk.SSO-25-YUP"
     TARGET_APP_NAMESPACE "derickgtwk"
     TARGET_CXX_STANDARD 20
     TARGET_IDE_GROUP "SSO-25"
-    PLUGIN_ID "derickgtwk.SSO-25"
-    PLUGIN_NAME "SSO-25"
+    PLUGIN_ID "derickgtwk.SSO-25-YUP"
+    PLUGIN_NAME "SSO-25-YUP"
     PLUGIN_VENDOR "derickgtwk"
     PLUGIN_EMAIL ""
     PLUGIN_VERSION "${target_version}"

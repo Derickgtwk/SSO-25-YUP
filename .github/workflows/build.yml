@@ -70,14 +70,14 @@ jobs:
           dst=pkg/SSO-25-YUP
           mkdir -p "$dst"
           pick() { find build -path build/_deps -prune -o -name "$1" -print | { grep -v '/_deps/' || true; } | head -1; }
-          for b in SSO-25.vst3 SSO-25.clap SSO-25.lv2 SSO-25.component; do
+          for b in SSO-25-YUP.vst3 SSO-25-YUP.clap SSO-25-YUP.lv2 SSO-25-YUP.component; do
             p=$(pick "$b")
             if [[ -n "$p" ]]; then cp -R "$p" "$dst/"; fi
           done
           case "${{ matrix.name }}" in
-            windows) cp "$(pick SSO-25.exe)" "$dst/" ;;
-            macos)   cp -R "$(pick SSO-25.app)" "$dst/" ;;
-            linux)   cp build/SSO-25 "$dst/" ;;
+            windows) cp "$(pick SSO-25-YUP.exe)" "$dst/" ;;
+            macos)   cp -R "$(pick SSO-25-YUP.app)" "$dst/" ;;
+            linux)   cp "$(find build -maxdepth 1 -name SSO-25-YUP -type f)" "$dst/" ;;
           esac
           ls -la "$dst"
           zip="SSO-25-YUP-$ver-${{ matrix.zipname }}.zip"
@@ -104,11 +104,11 @@ jobs:
         run: |
           find pkg/SSO-25-YUP -maxdepth 4 | sort
           host=$(find build -path build/_deps -prune -o \( -name Vst3Host -o -name Vst3Host.exe \) -type f -print | head -1)
-          mod=$(find pkg/SSO-25-YUP/SSO-25.vst3/Contents \( -name 'SSO-25.vst3' -o -name 'SSO-25.so' \) -type f | head -1)
+          mod=$(find pkg/SSO-25-YUP/SSO-25-YUP.vst3/Contents \( -name 'SSO-25-YUP.vst3' -o -name 'SSO-25-YUP.so' \) -type f | head -1)
           echo "host: $host  module: $mod"
           if [[ "${{ matrix.name }}" == windows ]]; then
             dumpbin=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -find '**/Hostx64/x64/dumpbin.exe' | head -1 | tr -d '\r')
             "$dumpbin" -nologo -dependents "$mod" || true
           fi
-          for mode in params load play state; do echo "== $mode"; "$host" "$mod" $mode; done
+          for mode in params load play state stress; do echo "== $mode"; "$host" "$mod" $mode; done
 
