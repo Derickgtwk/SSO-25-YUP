@@ -901,7 +901,9 @@ void LowreyAudioProcessorEditor::resized()
     surface.setBounds (0.0f, 0.0f, (float) baseW, (float) baseH);
     surface.setTransform (yup::AffineTransform::scaling (s).translated (ox, oy));
     proc.setUiScale (s);
+    // the help bubble waits until the size stops changing, or it flashed on and off while dragging
     bubble.setVisible (false);
+    hoverSince = nowMs();
 }
 
 void LowreyAudioProcessorEditor::paint (yup::Graphics& g)
