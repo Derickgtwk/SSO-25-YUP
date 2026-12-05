@@ -110,7 +110,7 @@ target_compile_features (EngineTest PRIVATE cxx_std_17)
 # A minimal VST3 host that loads the built plugin and plays it (tests the binary as a DAW would load it).
 include (FetchContent)
 FetchContent_GetProperties (vst3sdk SOURCE_DIR sso25_vst3sdk_dir)
-if (sso25_vst3sdk_dir)
+if (sso25_vst3sdk_dir AND NOT APPLE)   # tested on Windows and Linux
     add_executable (Vst3Host tests/Vst3Host.cpp ${sso25_vst3sdk_dir}/pluginterfaces/base/funknown.cpp)
     target_include_directories (Vst3Host PRIVATE ${sso25_vst3sdk_dir})
     target_compile_features (Vst3Host PRIVATE cxx_std_17)

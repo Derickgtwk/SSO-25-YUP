@@ -11,6 +11,7 @@
 #include "pluginterfaces/vst/ivstmessage.h"
 #ifdef _WIN32
  #define NOMINMAX
+ #include <cstdio>
  #include <windows.h>
  #include <psapi.h>
  static void* dlopen (const char* p, int) { return (void*) LoadLibraryA (p); }

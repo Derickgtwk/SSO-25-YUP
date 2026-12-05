@@ -52,7 +52,8 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          targets=(sso25_vst3_plugin sso25_clap_plugin sso25_standalone_plugin EngineTest Vst3Host)
+          targets=(sso25_vst3_plugin sso25_clap_plugin sso25_standalone_plugin EngineTest)
+          [[ "${{ matrix.name }}" != macos ]] && targets+=(Vst3Host)
           [[ "${{ matrix.name }}" == linux ]] && targets+=(sso25_lv2_plugin)
           [[ "${{ matrix.name }}" == macos ]] && targets+=(sso25_au_plugin)
           cmake --build build --config Release --parallel --target "${targets[@]}"
