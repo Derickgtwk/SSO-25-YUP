@@ -935,8 +935,12 @@ void LowreyAudioProcessorEditor::showSizeMenu()
 {
     auto m = newMenu (&sizeButton);
     const float cur = getScale();
+    // sizes bigger than the screen would leave part of the console outside it
+    float fits = kMaxScale;
+    if (auto screen = yup::Desktop::getInstance()->getPrimaryScreen())
+        fits = yup::jmin ((float) screen->workArea.getWidth() / (float) baseW, (float) screen->workArea.getHeight() / (float) baseH);
     for (float s : { 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f })
-        m.item (yup::String (yup::roundToInt (s * 100.0f)) + "%", true, std::abs (cur - s) < 0.02f, [this, s] { setScale (s); });
+        m.item (yup::String (yup::roundToInt (s * 100.0f)) + "%", s <= fits + 0.01f || s <= 1.0f, std::abs (cur - s) < 0.02f, [this, s] { setScale (s); });
     m.separator();
     m.item ("Fit to screen", true, false, [this] { setScale (defaultScale()); });
     showMenu (m);
