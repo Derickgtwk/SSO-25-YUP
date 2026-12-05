@@ -16,6 +16,7 @@ endif()
 
 # Windows: the C++ runtime goes inside the plugin (no Visual C++ Redistributable needed on the user's machine)
 set (CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set (SMTG_USE_STATIC_CRT ON CACHE BOOL "" FORCE)   # the VST3 SDK sets its own runtime flag
 
 set (YUP_DIR "" CACHE PATH "Path to a YUP checkout (leave empty to download)")
 set (YUP_GIT_COMMIT 825dbebe31adee7edb45b6364842a30e1fef6ba6)
