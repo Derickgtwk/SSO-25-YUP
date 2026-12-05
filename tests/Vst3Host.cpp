@@ -385,6 +385,65 @@ int main (int argc, char** argv)
         printf ("editor_cycles_ok %d\n", n);
         return 0;
     }
+    if (mode == "resize")
+    {
+        // The plugin changes its own size, as its Size menu does (SSO25_TEST_SCALE): a host frame
+        // follows resizeView like most DAWs, or (NO_ONSIZE) never calls onSize back.
+        const bool callOnSize = getenv ("NO_ONSIZE") == nullptr;
+        WNDCLASSA wc {}; wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA (nullptr); wc.lpszClassName = "Vst3HostResize";
+        RegisterClassA (&wc);
+        const DWORD style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        IPlugView* view = p.ctrl ? p.ctrl->createView ("editor") : nullptr;
+        if (! view) { printf ("no editor view\n"); return 4; }
+        ViewRect r {}; view->getSize (&r);
+        RECT wr { 0, 0, r.getWidth(), r.getHeight() }; AdjustWindowRect (&wr, style, FALSE);
+        HWND wnd = CreateWindowA ("Vst3HostResize", "host", style, 0, 0, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, wc.hInstance, nullptr);
+        struct Frame : IPlugFrame
+        {
+            HWND wnd; DWORD style; bool callOnSize; int calls = 0;
+            tresult PLUGIN_API resizeView (IPlugView* v, ViewRect* nr) override
+            {
+                ++calls;
+                printf ("  resizeView %dx%d\n", nr->getWidth(), nr->getHeight()); fflush (stdout);
+                RECT w { 0, 0, nr->getWidth(), nr->getHeight() }; AdjustWindowRect (&w, style, FALSE);
+                SetWindowPos (wnd, nullptr, 0, 0, w.right - w.left, w.bottom - w.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if (callOnSize) v->onSize (nr);
+                return kResultOk;
+            }
+            tresult PLUGIN_API queryInterface (const TUID iid, void** o) override
+            {
+                if (FUnknownPrivate::iidEqual (iid, IPlugFrame::iid) || FUnknownPrivate::iidEqual (iid, FUnknown::iid)) { *o = this; return kResultOk; }
+                *o = nullptr; return kNoInterface;
+            }
+            NOREF
+        } frame;
+        frame.wnd = wnd; frame.style = style; frame.callOnSize = callOnSize;
+        view->setFrame (&frame);
+        printf ("getSize %dx%d onSize_from_host %d\n", r.getWidth(), r.getHeight(), (int) callOnSize);
+        if (view->attached (wnd, kPlatformTypeHWND) != kResultOk) { printf ("attached failed\n"); return 5; }
+        auto report = [&] (const char* when)
+        {
+            ViewRect v {}; view->getSize (&v);
+            RECT host {}; GetClientRect (wnd, &host);
+            HWND child = GetWindow (wnd, GW_CHILD);
+            RECT c {}; if (child) { GetWindowRect (child, &c); MapWindowPoints (nullptr, wnd, (POINT*) &c, 2); }
+            printf ("%s: view %dx%d, host area %ldx%ld, plugin window %ld,%ld %ldx%ld, resizeView calls %d\n", when, v.getWidth(), v.getHeight(),
+                    host.right, host.bottom, c.left, c.top, c.right - c.left, c.bottom - c.top, frame.calls);
+            fflush (stdout);
+        };
+        auto t0 = Clock::now(); bool before = false;
+        while (ms (t0, Clock::now()) < 3500.0)
+        {
+            MSG m; while (PeekMessageA (&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage (&m); DispatchMessageA (&m); }
+            p.block();
+            if (! before && ms (t0, Clock::now()) > 600.0) { report ("before"); before = true; }
+            Sleep (2);
+        }
+        report ("after");
+        view->removed(); view->release(); DestroyWindow (wnd);
+        p.close();
+        return 0;
+    }
 #endif
     if (mode == "params")
     {

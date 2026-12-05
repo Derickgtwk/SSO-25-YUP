@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include <cstdlib>
 #include <cmath>
 #include <iterator>
 
@@ -851,6 +852,7 @@ LowreyAudioProcessorEditor::LowreyAudioProcessorEditor (LowreyAudioProcessor& p)
     layout();
     for (auto& t : tabs) t->jumpToState();
     skin::Textures::get().acquire (baseW, baseH);
+    if (std::getenv ("SSO25_TEST_SCALE") != nullptr) testScaleTicks = 60;
     timerCallback();
     startTimerHz (60);
 }
@@ -1515,6 +1517,9 @@ void LowreyAudioProcessorEditor::timerCallback()
     const double now = yup::Time::getMillisecondCounterHiRes() * 0.001;
     const float dt = lastFrame > 0.0 ? (float) yup::jlimit (0.0, 0.1, now - lastFrame) : 0.0f;
     lastFrame = now;
+
+    if (testScaleTicks > 0 && --testScaleTicks == 0)
+        if (const char* t = std::getenv ("SSO25_TEST_SCALE")) setScale ((float) std::atof (t));
 
     // the textures arrive from their thread: redraw the console once with them
     if (! texturesShown && skin::Textures::get().ready())

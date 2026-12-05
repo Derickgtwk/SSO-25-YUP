@@ -47,9 +47,9 @@ else()
     FetchContent_MakeAvailable (yup)
 endif()
 
-# Windows: rive compiles its Direct3D shaders with D3DCompile every time a window creates its
-# GPU device, which made each opening of the plugin window slow. Keep the compiled shaders in a
-# process-wide cache, and do not abort the host when the compiler only prints warnings.
+# Windows: rive compiles its Direct3D shaders again for every window, which made opening the
+# plugin window slow. cmake/rive_d3d_shader_cache.inl keeps them in memory and on disk; this also
+# stops rive from closing the host when the shader compiler only prints a warning.
 if (WIN32)
     if (YUP_DIR)
         set (sso25_yup_src "${YUP_DIR}")
@@ -59,37 +59,10 @@ if (WIN32)
     set (sso25_pm "${sso25_yup_src}/thirdparty/rive/source/renderer/d3d/pipeline_manager.cpp")
     file (READ "${sso25_pm}" sso25_pm_src)
     if (NOT sso25_pm_src MATCHES "SSO25_SHADER_CACHE")
-        string (REPLACE "#include <sstream>" "#include <sstream>\n#include <mutex>\n#include <unordered_map> // SSO25_SHADER_CACHE" sso25_pm_src "${sso25_pm_src}")
+        string (REPLACE "#include <sstream>" "#include <sstream>\n#include <chrono>\n#include <cstdlib>\n#include <cstring>\n#include <filesystem>\n#include <fstream>\n#include <functional>\n#include <mutex>\n#include <unordered_map> // SSO25_SHADER_CACHE" sso25_pm_src "${sso25_pm_src}")
         string (REPLACE "ComPtr<ID3DBlob> compile_shader_to_blob(" "ComPtr<ID3DBlob> compile_shader_to_blob_uncached(" sso25_pm_src "${sso25_pm_src}")
         string (REPLACE "reinterpret_cast<char*>(errors->GetBufferPointer()));\n    abort();" "reinterpret_cast<char*>(errors->GetBufferPointer()));" sso25_pm_src "${sso25_pm_src}")
-        string (REPLACE "}; // namespace rive::gpu::d3d_utils" [=[
-ComPtr<ID3DBlob> compile_shader_to_blob(
-    DrawType drawType,
-    ShaderFeatures shaderFeatures,
-    InterlockMode interlockMode,
-    ShaderMiscFlags shaderMiscFlags,
-    const D3DCapabilities& d3dCapabilities,
-    const char* target)
-{
-  // Never freed: the cache must outlive every device, also while the DLL unloads.
-  static std::mutex* lock = new std::mutex();
-  static auto* cache = new std::unordered_map<std::string, ComPtr<ID3DBlob>>();
-  std::string key = std::string(target) + '\n' +
-                    build_shader(drawType, shaderFeatures, interlockMode, shaderMiscFlags,
-                                 d3dCapabilities, shader_type_define_from_target(target));
-  {
-    std::lock_guard<std::mutex> g(*lock);
-    auto it = cache->find(key);
-    if (it != cache->end())
-      return it->second;
-  }
-  ComPtr<ID3DBlob> blob = compile_shader_to_blob_uncached(drawType, shaderFeatures, interlockMode,
-                                                          shaderMiscFlags, d3dCapabilities, target);
-  std::lock_guard<std::mutex> g(*lock);
-  (*cache)[key] = blob;
-  return blob;
-}
-}; // namespace rive::gpu::d3d_utils]=] sso25_pm_src "${sso25_pm_src}")
+        string (REPLACE "}; // namespace rive::gpu::d3d_utils" "#include \"${CMAKE_CURRENT_LIST_DIR}/cmake/rive_d3d_shader_cache.inl\"\n}; // namespace rive::gpu::d3d_utils" sso25_pm_src "${sso25_pm_src}")
         file (WRITE "${sso25_pm}" "${sso25_pm_src}")
     endif()
 endif()
