@@ -2,7 +2,7 @@ name: Build plugin
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'test-*']
   pull_request:
   workflow_dispatch:
 
@@ -112,4 +112,5 @@ jobs:
             "$dumpbin" -nologo -dependents "$mod" || true
           fi
           for mode in params load play state stress; do echo "== $mode"; "$host" "$mod" $mode; done
+          if [[ "${{ matrix.name }}" == windows ]]; then echo "== editor"; "$host" "$mod" editor 12; fi
 

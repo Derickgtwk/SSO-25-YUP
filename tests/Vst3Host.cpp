@@ -9,6 +9,7 @@
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/ivstmessage.h"
+#include "pluginterfaces/gui/iplugview.h"
 #ifdef _WIN32
  #define NOMINMAX
  #include <cstdio>
@@ -38,7 +39,7 @@ DEF_CLASS_IID (IComponent) DEF_CLASS_IID (IAudioProcessor) DEF_CLASS_IID (IEditC
 DEF_CLASS_IID (IEventList) DEF_CLASS_IID (IParameterChanges) DEF_CLASS_IID (IParamValueQueue) DEF_CLASS_IID (IComponentHandler)
 DEF_CLASS_IID (IConnectionPoint) DEF_CLASS_IID (IMessage) DEF_CLASS_IID (IAttributeList)
 }
-DEF_CLASS_IID (IPluginBase) DEF_CLASS_IID (IPluginFactory) DEF_CLASS_IID (IBStream) DEF_CLASS_IID (FUnknown)
+DEF_CLASS_IID (IPlugView) DEF_CLASS_IID (IPlugFrame) DEF_CLASS_IID (IPluginBase) DEF_CLASS_IID (IPluginFactory) DEF_CLASS_IID (IBStream) DEF_CLASS_IID (FUnknown)
 }
 
 using Clock = std::chrono::steady_clock;
@@ -344,6 +345,47 @@ int main (int argc, char** argv)
     p.activate();
     auto t2 = Clock::now();
 
+#ifdef _WIN32
+    if (mode == "editor")
+    {
+        // As a DAW does: hold a chord, and open and close the plugin window again and again,
+        // drawing for a while each time (the crash reported in FL Studio: close, reopen, notes held)
+        const int n = argc > 3 ? atoi (argv[3]) : 10;
+        WNDCLASSA wc {}; wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA (nullptr); wc.lpszClassName = "Vst3HostWnd";
+        RegisterClassA (&wc);
+        auto full = fullRegistration (p, 1.0);
+        Events on; chord (on, true);
+        p.block (&on, &full);
+        for (int i = 0; i < n; ++i)
+        {
+            HWND wnd = CreateWindowA ("Vst3HostWnd", "host", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 1400, 1000, nullptr, nullptr, wc.hInstance, nullptr);
+            auto a = Clock::now();
+            IPlugView* view = p.ctrl ? p.ctrl->createView ("editor") : nullptr;
+            if (! view) { printf ("no editor view\n"); return 4; }
+            ViewRect r {}; view->getSize (&r);
+            if (view->attached (wnd, kPlatformTypeHWND) != kResultOk) { printf ("attached failed\n"); return 5; }
+            const double openMs = ms (a, Clock::now());
+            // pump window messages and play for ~1.5 s
+            auto t0 = Clock::now(); int blocks = 0;
+            while (ms (t0, Clock::now()) < 1500.0)
+            {
+                MSG m; while (PeekMessageA (&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage (&m); DispatchMessageA (&m); }
+                p.block(); ++blocks;
+                Sleep (2);
+            }
+            a = Clock::now();
+            view->removed();
+            view->release();
+            DestroyWindow (wnd);
+            MSG m; while (PeekMessageA (&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage (&m); DispatchMessageA (&m); }
+            printf ("editor %d: size %dx%d open_ms %.1f close_ms %.1f blocks %d rss_mb %.1f\n", i, r.right - r.left, r.bottom - r.top, openMs, ms (a, Clock::now()), blocks, rssMB());
+            fflush (stdout);
+        }
+        p.close();
+        printf ("editor_cycles_ok %d\n", n);
+        return 0;
+    }
+#endif
     if (mode == "params")
     {
         auto ps = p.params();
