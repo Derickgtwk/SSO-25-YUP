@@ -14,6 +14,9 @@ if (APPLE)
     enable_language (OBJC OBJCXX)   # YUP's Apple sources are Objective-C++
 endif()
 
+# Windows: the C++ runtime goes inside the plugin (no Visual C++ Redistributable needed on the user's machine)
+set (CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 set (YUP_DIR "" CACHE PATH "Path to a YUP checkout (leave empty to download)")
 set (YUP_GIT_COMMIT 825dbebe31adee7edb45b6364842a30e1fef6ba6)
 
