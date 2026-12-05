@@ -313,9 +313,10 @@ Textures::~Textures()
     if (worker.joinable()) worker.join();
 }
 
-void Textures::request (int w, int h)
+void Textures::acquire (int w, int h)
 {
-    if (w == reqW && h == reqH) return;
+    ++users;
+    if (w == reqW && h == reqH && (isReady || worker.joinable())) return;
     stop = true;
     if (worker.joinable()) worker.join();
     stop = false;
@@ -332,6 +333,15 @@ void Textures::request (int w, int h)
         metalImage = std::move (metal);
         isReady = true;
     });
+}
+
+void Textures::release()
+{
+    if (users > 0 && --users > 0) return;
+    stop = true;
+    if (worker.joinable()) worker.join();
+    stop = false;
+    // an unfinished render is started again by the next window; finished images are kept
 }
 
 // ------------------------------------------------------------------ panel drawing

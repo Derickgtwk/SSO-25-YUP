@@ -850,7 +850,7 @@ LowreyAudioProcessorEditor::LowreyAudioProcessorEditor (LowreyAudioProcessor& p)
 
     layout();
     for (auto& t : tabs) t->jumpToState();
-    skin::Textures::get().request (baseW, baseH);
+    skin::Textures::get().acquire (baseW, baseH);
     timerCallback();
     startTimerHz (60);
 }
@@ -858,6 +858,7 @@ LowreyAudioProcessorEditor::LowreyAudioProcessorEditor (LowreyAudioProcessor& p)
 LowreyAudioProcessorEditor::~LowreyAudioProcessorEditor()
 {
     stopTimer();
+    skin::Textures::get().release();   // the last window to close stops the texture thread
 }
 
 yup::Size<int> LowreyAudioProcessorEditor::getPreferredSize() const
@@ -1519,6 +1520,8 @@ void LowreyAudioProcessorEditor::timerCallback()
     if (! texturesShown && skin::Textures::get().ready())
     {
         texturesShown = true;
+        woodImage = skin::Textures::get().wood();     // copies share the pixels, not the GPU texture
+        metalImage = skin::Textures::get().metal();
         background.repaint();
     }
 
@@ -1569,11 +1572,11 @@ void LowreyAudioProcessorEditor::timerCallback()
 
 void LowreyAudioProcessorEditor::paintBackground (yup::Graphics& g)
 {
-    auto& tex = skin::Textures::get();
     const R all (0.0f, 0.0f, (float) baseW, (float) baseH);
+    const bool haveTextures = texturesShown && woodImage.isValid() && metalImage.isValid();
 
     // cabinet wood
-    if (tex.ready()) g.drawImage (tex.wood(), all);
+    if (haveTextures) g.drawImage (woodImage, all);
     else skin::drawWoodFallback (g, all);
     skin::drawLacquer (g, all);
 
@@ -1584,7 +1587,7 @@ void LowreyAudioProcessorEditor::paintBackground (yup::Graphics& g)
     skin::drawEngraved (g, "EXPRESSION", expressionLabel.withTrimmedRight (8.0f), skin::sans (9.5f), yup::Justification::centerRight, 0.15f);
     skin::drawEngraved (g, "MASTER", masterLabel.withTrimmedRight (8.0f), skin::sans (9.5f), yup::Justification::centerRight, 0.15f);
 
-    const auto* metal = tex.ready() ? &tex.metal() : nullptr;
+    const auto* metal = haveTextures ? &metalImage : nullptr;
     skin::drawPanel (g, panelUpper, metal, all);
     skin::drawPanel (g, panelLower, metal, all);
 

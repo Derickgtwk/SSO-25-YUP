@@ -57,7 +57,10 @@ class Textures
 public:
     static constexpr float kPxPerUnit = 2.0f;
     static Textures& get();
-    void request (int w, int h);       // starts the render (once per size)
+    // Each open window holds the textures: the first starts the render (once per size), the last
+    // to close stops and joins the thread, so no thread is left running when the host unloads the plugin.
+    void acquire (int w, int h);
+    void release();
     bool ready() const noexcept { return isReady.load(); }
     const yup::Image& wood() const     { return woodImage; }
     const yup::Image& metal() const    { return metalImage; }
@@ -67,7 +70,7 @@ private:
     std::thread worker;
     std::atomic<bool> isReady { false }, stop { false };
     yup::Image woodImage, metalImage;
-    int reqW = 0, reqH = 0;
+    int reqW = 0, reqH = 0, users = 0;
 };
 
 void drawWoodFallback (yup::Graphics&, yup::Rectangle<float>);
